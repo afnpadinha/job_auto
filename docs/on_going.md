@@ -9,12 +9,14 @@ The current state of Job Scout. Updated after every step.
 - `docker-compose.yml` + `.env.example` for Postgres
 - `CLAUDE.md`, `write-code` and `commit` skills
 - Project skeleton (branch `setup`): `pyproject.toml` (uv, Ruff + pytest config), `uv.lock`, `src/job_scout/` package, one smoke test
-- Test Postgres fixture (`tests/conftest.py`): loads `db/schema.sql` into the database in `TEST_DATABASE_URL`, rolls back after each test. **Not yet run against a real database**: the sandbox has no Postgres, so the DB tests skipped
+- Test Postgres fixture (`tests/conftest.py`): loads `db/schema.sql` into the database in `TEST_DATABASE_URL`, rolls back after each test. Verified on Postgres 16 in Docker (3 tests pass). Run with `uv run --env-file .env pytest`
+- Postgres uses an uncommon host port (set in `docker-compose.yml`), because the usual ones are often taken
 
 ## Next
 
 1. DB connection helper (psycopg 3) + a smoke test against the test database
-3. `sources.yaml` + the sync into the `sources` table
+2. `sources.yaml` + the sync into the `sources` table
+3. `source_health` view (schema + `database.md` + `view.md`), then pipeline step 0 (Trigger)
 4. First source parser: Arbeitnow (API)
 
 ## Open decisions
