@@ -1,0 +1,454 @@
+-- =====================================================================
+-- Job Scout: database schema (Postgres 16+)
+-- Runs once, automatically, when the Postgres container starts with an
+-- empty volume. To re-run: docker compose down -v && docker compose up -d
+-- =====================================================================
+
+
+-- Trigram similarity, used to spot the same job posted on two boards.
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+
+-- ---------------------------------------------------------------------
+-- 1. Enums: fixed lists. Postgres rejects any value not listed here.
+--    Add a value later with: ALTER TYPE work_mode ADD VALUE 'x';
+-- ---------------------------------------------------------------------
+CREATE TYPE work_mode          AS ENUM ('onsite', 'hybrid', 'remote');
+CREATE TYPE employment_type    AS ENUM ('full_time', 'part_time', 'internship', 'working_student', 'freelance');
+CREATE TYPE job_status         AS ENUM ('new', 'extraction_failed', 'classified', 'reviewed', 'applied', 'archived');
+CREATE TYPE decision           AS ENUM ('yes', 'no');
+CREATE TYPE importance         AS ENUM ('required', 'nice_to_have');
+CREATE TYPE application_status AS ENUM ('applied', 'interview', 'offer', 'rejected', 'ghosted');
+CREATE TYPE lead_status        AS ENUM ('new', 'contacted', 'replied', 'converted', 'dead');
+CREATE TYPE skill_level        AS ENUM ('basic', 'intermediate', 'advanced');
+CREATE TYPE experience_type    AS ENUM ('work', 'project', 'education');
+CREATE TYPE project_context    AS ENUM ('personal', 'university', 'freelance');
+CREATE TYPE source_kind        AS ENUM ('job_board', 'news', 'careers_page', 'manual');
+CREATE TYPE fetch_method       AS ENUM ('api', 'rss', 'scrape', 'email', 'ats', 'paste');
+CREATE TYPE target_type        AS ENUM ('job', 'lead');
+CREATE TYPE company_type       AS ENUM ('startup', 'scaleup', 'corporate', 'agency', 'public_sector', 'nonprofit');
+CREATE TYPE company_stage      AS ENUM ('pre_seed', 'seed', 'series_a', 'series_b', 'series_c_plus', 'bootstrapped', 'public');
+CREATE TYPE size_band          AS ENUM ('1_10', '11_50', '51_200', '201_1000', '1000_plus');
+CREATE TYPE rule_kind          AS ENUM ('filter', 'guidance');
+CREATE TYPE rule_status        AS ENUM ('proposed', 'active', 'disabled');
+CREATE TYPE prompt_status      AS ENUM ('draft', 'active', 'retired');
+
+
+-- ---------------------------------------------------------------------
+-- 2. Helper: keeps updated_at current on every UPDATE.
+-- ---------------------------------------------------------------------
+CREATE FUNCTION set_updated_at() RETURNS trigger AS $$
+BEGIN
+  NEW.updated_at := now();
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+
+-- ---------------------------------------------------------------------
+-- 3. You: profile, experiences, skills
+-- ---------------------------------------------------------------------
+
+-- The root. One row per CV variant ("AI engineer", "data analyst").
+CREATE TABLE profile (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name        text  NOT NULL,
+  label       text  NOT NULL UNIQUE,
+  contact     jsonb NOT NULL DEFAULT '{}',   -- email, phone, links
+  preferences jsonb NOT NULL DEFAULT '{}',   -- locations, hours, deal-breakers
+  summary     text,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now()
+);
+
+-- Your master CV split into units. Parent of work_experiences and projects.
+CREATE TABLE experiences (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  profile_id  bigint NOT NULL REFERENCES profile(id) ON DELETE CASCADE,
+  type        experience_type NOT NULL,
+  title       text NOT NULL,
+  org         text,                          -- employer or university, null for personal projects
+  start_date  date,
+  end_date    date,                          -- null = ongoing
+  bullets     jsonb NOT NULL DEFAULT '[]',   -- original achievement lines, never rewritten
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  CHECK (end_date IS NULL OR start_date IS NULL OR end_date >= start_date),
+  -- These two exist only so other tables can point at (id, type) and (id, profile_id):
+  UNIQUE (id, type),
+  UNIQUE (id, profile_id)
+);
+
+-- Child of experiences, only for type 'work'.
+-- The (experience_id, type) foreign key makes it impossible to attach
+-- work details to an experience that is a project.
+CREATE TABLE work_experiences (
+  experience_id   bigint PRIMARY KEY,
+  type            experience_type NOT NULL DEFAULT 'work' CHECK (type = 'work'),
+  employment_type employment_type,
+  work_mode       work_mode,
+  location        text,
+  FOREIGN KEY (experience_id, type) REFERENCES experiences(id, type) ON DELETE CASCADE
+);
+
+-- Child of experiences, only for type 'project'.
+CREATE TABLE projects (
+  experience_id bigint PRIMARY KEY,
+  type          experience_type NOT NULL DEFAULT 'project' CHECK (type = 'project'),
+  context       project_context,
+  repo_url      text,
+  demo_url      text,
+  team_size     smallint CHECK (team_size >= 1),   -- 1 = solo
+  FOREIGN KEY (experience_id, type) REFERENCES experiences(id, type) ON DELETE CASCADE
+);
+
+-- The dictionary: every skill exists once.
+CREATE TABLE skills (
+  id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  parent_skill_id bigint REFERENCES skills(id) ON DELETE SET NULL,   -- numpy -> Python
+  name            text NOT NULL,
+  category        text,                                             -- language, library, tool, domain...
+  aliases         text[] NOT NULL DEFAULT '{}',                     -- other spellings: {Postgres, PG}
+  CHECK (parent_skill_id IS NULL OR parent_skill_id <> id)
+);
+-- "Python" and "python" count as the same skill.
+CREATE UNIQUE INDEX skills_name_lower_uq ON skills (lower(name));
+-- Fast "is this word an alias of some skill?" lookups.
+CREATE INDEX skills_aliases_gin ON skills USING gin (aliases);
+
+-- Which skills a profile claims, and how well.
+CREATE TABLE my_skills (
+  profile_id bigint NOT NULL REFERENCES profile(id) ON DELETE CASCADE,
+  skill_id   bigint NOT NULL REFERENCES skills(id),
+  level      skill_level NOT NULL DEFAULT 'intermediate',
+  years      numeric(4,1) CHECK (years >= 0),
+  PRIMARY KEY (profile_id, skill_id)
+);
+
+-- Proof: which experience shows which of YOUR skills.
+-- (profile_id, skill_id) -> my_skills: no proof for a skill you don't claim.
+-- (experience_id, profile_id) -> experiences: the experience must be the same profile's.
+CREATE TABLE experience_skills (
+  experience_id bigint NOT NULL,
+  skill_id      bigint NOT NULL,
+  profile_id    bigint NOT NULL,
+  PRIMARY KEY (experience_id, skill_id),
+  FOREIGN KEY (profile_id, skill_id)    REFERENCES my_skills(profile_id, skill_id) ON DELETE CASCADE,
+  FOREIGN KEY (experience_id, profile_id) REFERENCES experiences(id, profile_id)   ON DELETE CASCADE
+);
+CREATE INDEX experience_skills_skill_idx ON experience_skills (profile_id, skill_id);
+
+
+-- ---------------------------------------------------------------------
+-- 4. The market: companies, scout runs, jobs
+-- ---------------------------------------------------------------------
+
+-- Employers and startups. Facts about the company only; your pursuit of it lives in leads.
+CREATE TABLE companies (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name        text NOT NULL,
+  website     text,
+  careers_url text,
+  about       text,                          -- fetched site text, used for cover letter hooks
+  -- Filled by the LLM from the website and funding news; null = unknown.
+  -- "Startup" is a fact that changes over time, so it's a column, not a separate table.
+  company_type company_type,
+  stage        company_stage,
+  size_band    size_band,
+  founded_year smallint CHECK (founded_year BETWEEN 1000 AND 2100),
+  funding     jsonb NOT NULL DEFAULT '[]',   -- rounds as reported: [{round, amount, date, source}]
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  -- Funding stages only make sense for startups and scaleups; any company can be public.
+  -- A 200-year-old private company has no stage (null).
+  CHECK (stage IS NULL OR stage = 'public' OR company_type IN ('startup', 'scaleup'))
+);
+CREATE UNIQUE INDEX companies_name_lower_uq ON companies (lower(name));
+CREATE INDEX companies_type_idx ON companies (company_type);
+
+-- The scout's to-do list: every place it checks, and how.
+-- The worker reads the active rows each run. Each one still needs a parser module in code.
+CREATE TABLE sources (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name        text NOT NULL UNIQUE,              -- e.g. arbeitnow; must match the parser module name
+  kind        source_kind  NOT NULL,
+  method      fetch_method NOT NULL,
+  base_url    text NOT NULL,
+  fetch_every interval NOT NULL DEFAULT '6 hours',
+  active      boolean NOT NULL DEFAULT true,     -- switch off without deleting history
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+-- One row per scout run per source. Lets you see when a source breaks.
+CREATE TABLE source_runs (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  source_id   bigint NOT NULL REFERENCES sources(id),
+  started_at  timestamptz NOT NULL DEFAULT now(),
+  finished_at timestamptz,
+  found       integer NOT NULL DEFAULT 0,
+  new         integer NOT NULL DEFAULT 0,
+  failed      integer NOT NULL DEFAULT 0,
+  error       text,
+  UNIQUE (id, source_id)   -- target for jobs/leads, so their run and source can't disagree
+);
+CREATE INDEX source_runs_source_idx ON source_runs (source_id, started_at DESC);
+
+-- One row per posting found.
+CREATE TABLE jobs (
+  id                  bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  company_id          bigint REFERENCES companies(id),
+  source_id           bigint NOT NULL REFERENCES sources(id),
+  source_run_id       bigint,                       -- null if added by hand
+  url                 text UNIQUE,                  -- dedupe key; null only for pasted text without a link
+  title               text,
+  location            text,
+  work_mode           work_mode,
+  employment_type     employment_type,
+  hours_min           smallint CHECK (hours_min BETWEEN 1 AND 80),
+  hours_max           smallint CHECK (hours_max BETWEEN 1 AND 80),
+  description         text,
+  description_hash    text,                         -- hash of the cleaned description (lowercase, no HTML/punctuation)
+  duplicate_of        bigint REFERENCES jobs(id) ON DELETE SET NULL,   -- null = original; else the first job seen
+  raw                 jsonb,                        -- original payload or {"html": "..."}; always saved first
+  posted_at           timestamptz,
+  fetched_at          timestamptz NOT NULL DEFAULT now(),
+  status              job_status NOT NULL DEFAULT 'new',
+  extraction_attempts smallint NOT NULL DEFAULT 0,
+  last_error          text,
+  CHECK (hours_min IS NULL OR hours_max IS NULL OR hours_min <= hours_max),
+  CHECK (duplicate_of IS NULL OR duplicate_of <> id),
+  -- Minimum to count as a job. Anything less must be marked extraction_failed.
+  CHECK (status = 'extraction_failed'
+         OR (company_id IS NOT NULL AND title IS NOT NULL AND description IS NOT NULL)),
+  -- The run must belong to the same source:
+  FOREIGN KEY (source_run_id, source_id) REFERENCES source_runs(id, source_id)
+);
+CREATE INDEX jobs_status_idx  ON jobs (status);
+CREATE INDEX jobs_company_idx ON jobs (company_id);
+CREATE INDEX jobs_posted_idx  ON jobs (posted_at DESC);
+-- Duplicate detection: exact match within a company, then text similarity.
+CREATE INDEX jobs_company_hash_idx ON jobs (company_id, description_hash);
+CREATE INDEX jobs_description_trgm ON jobs USING gin (description gin_trgm_ops);
+CREATE INDEX jobs_duplicate_of_idx ON jobs (duplicate_of);
+
+-- What each job asks for. skill_id must exist in skills first.
+CREATE TABLE job_skills (
+  job_id     bigint NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  skill_id   bigint NOT NULL REFERENCES skills(id),
+  importance importance NOT NULL DEFAULT 'required',
+  PRIMARY KEY (job_id, skill_id)
+);
+CREATE INDEX job_skills_skill_idx ON job_skills (skill_id);
+
+
+-- A lead: an event that makes a company worth approaching before it posts a job,
+-- e.g. "raised a Series A". One company can be a lead several times (one per event).
+CREATE TABLE leads (
+  id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  company_id     bigint NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+  source_id      bigint NOT NULL REFERENCES sources(id),   -- e.g. brutkasten
+  source_run_id  bigint,
+  source_url     text NOT NULL,                 -- the article
+  discovered_at  timestamptz NOT NULL DEFAULT now(),
+  trigger_reason text NOT NULL,                 -- "Series A, EUR 5M, building LLM agents"
+  status         lead_status NOT NULL DEFAULT 'new',
+  history        jsonb NOT NULL DEFAULT '[]',   -- outreach timeline: [{at, channel, contact, note}]
+  job_id         bigint REFERENCES jobs(id) ON DELETE SET NULL,   -- the posting it turned into
+  -- One article can mention several companies, but each company once per article:
+  UNIQUE (company_id, source_url),
+  -- A converted lead must point to the job it became:
+  CHECK (status <> 'converted' OR job_id IS NOT NULL),
+  FOREIGN KEY (source_run_id, source_id) REFERENCES source_runs(id, source_id)
+);
+CREATE INDEX leads_status_idx  ON leads (status);
+CREATE INDEX leads_company_idx ON leads (company_id);
+
+
+-- ---------------------------------------------------------------------
+-- 5. Judgement and learning: rules, prompts, the LLM's opinion and yours
+-- ---------------------------------------------------------------------
+
+-- What the learner (an LLM step) has learned from your decisions.
+-- It proposes, code validates, you approve. Only active rules reach the classifier.
+CREATE TABLE learned_rules (
+  id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  applies_to   target_type NOT NULL,     -- which classifier uses it
+  rule         text NOT NULL,            -- plain words: "Reject jobs that require German"
+  kind         rule_kind NOT NULL,       -- filter = code rejects before the LLM; guidance = goes in the prompt
+  status       rule_status NOT NULL DEFAULT 'proposed',
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  activated_at timestamptz,              -- when you approved it
+  CHECK (status = 'proposed' OR activated_at IS NOT NULL),
+  UNIQUE (id, applies_to)                -- target for prompt_rules
+);
+CREATE INDEX learned_rules_active_idx ON learned_rules (applies_to) WHERE status = 'active';
+
+-- Every version of the classifier prompt, saved in full.
+-- A new version starts as draft, must pass the regression test on past decisions, then goes active.
+CREATE TABLE prompts (
+  id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  target       target_type NOT NULL,     -- job or lead classifier
+  version      text NOT NULL UNIQUE,     -- e.g. job-v3
+  template     text NOT NULL,            -- the full prompt text
+  status       prompt_status NOT NULL DEFAULT 'draft',
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  activated_at timestamptz,
+  CHECK (status = 'draft' OR activated_at IS NOT NULL),
+  UNIQUE (id, target)                    -- target for prompt_rules
+);
+-- Only one live prompt per classifier:
+CREATE UNIQUE INDEX prompts_one_active_uq ON prompts (target) WHERE status = 'active';
+
+-- Snapshot: exactly which rules were part of each prompt version.
+-- The target column makes sure a job prompt can only include job rules.
+CREATE TABLE prompt_rules (
+  prompt_id bigint NOT NULL,
+  rule_id   bigint NOT NULL,
+  target    target_type NOT NULL,
+  PRIMARY KEY (prompt_id, rule_id),
+  FOREIGN KEY (prompt_id, target) REFERENCES prompts(id, target) ON DELETE CASCADE,
+  FOREIGN KEY (rule_id, target)   REFERENCES learned_rules(id, applies_to)
+);
+CREATE INDEX prompt_rules_rule_idx ON prompt_rules (rule_id);
+
+-- The LLM's verdict on a job OR a lead. Many per item: one per profile per prompt run.
+CREATE TABLE classifications (
+  id                  bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  job_id              bigint REFERENCES jobs(id)  ON DELETE CASCADE,
+  lead_id             bigint REFERENCES leads(id) ON DELETE CASCADE,
+  profile_id          bigint NOT NULL REFERENCES profile(id) ON DELETE CASCADE,
+  prompt_id           bigint NOT NULL REFERENCES prompts(id),       -- exact prompt + rules that produced this
+  is_match            boolean  NOT NULL,
+  score               smallint NOT NULL CHECK (score BETWEEN 0 AND 100),
+  result              jsonb    NOT NULL DEFAULT '{}',   -- job: {matched, easy_gaps, missing, red_flags, reason}
+                                                      -- lead: {domain_match, stage, red_flags, angle, reason}
+  rejected_by_rule_id bigint REFERENCES learned_rules(id),         -- set when a filter rejected it before the LLM
+  model               text,                                        -- null when a filter decided
+  created_at          timestamptz NOT NULL DEFAULT now(),
+  -- Exactly one of job_id / lead_id is set:
+  CHECK (num_nonnulls(job_id, lead_id) = 1),
+  -- A filter rejection is always a non-match with score 0:
+  CHECK (rejected_by_rule_id IS NULL OR (NOT is_match AND score = 0))
+);
+CREATE INDEX classifications_job_idx    ON classifications (job_id,  profile_id, created_at DESC);
+CREATE INDEX classifications_lead_idx   ON classifications (lead_id, profile_id, created_at DESC);
+CREATE INDEX classifications_prompt_idx ON classifications (prompt_id);
+CREATE INDEX classifications_rule_idx   ON classifications (rejected_by_rule_id) WHERE rejected_by_rule_id IS NOT NULL;
+
+-- Your verdict on a job OR a lead. At most one per item.
+-- A decision on something the classifier rejected is an audit: it measures missed jobs.
+CREATE TABLE decisions (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  job_id     bigint UNIQUE REFERENCES jobs(id)  ON DELETE CASCADE,
+  lead_id    bigint UNIQUE REFERENCES leads(id) ON DELETE CASCADE,
+  decision   decision NOT NULL,
+  reason     text,                           -- why; required for a no
+  decided_at timestamptz NOT NULL DEFAULT now(),
+  -- Exactly one of job_id / lead_id is set:
+  CHECK (num_nonnulls(job_id, lead_id) = 1),
+  CHECK (decision = 'yes' OR reason IS NOT NULL)
+);
+
+-- Why a rule exists: the decisions it was learned from.
+CREATE TABLE rule_evidence (
+  rule_id     bigint NOT NULL REFERENCES learned_rules(id) ON DELETE CASCADE,
+  decision_id bigint NOT NULL REFERENCES decisions(id)     ON DELETE CASCADE,
+  PRIMARY KEY (rule_id, decision_id)
+);
+CREATE INDEX rule_evidence_decision_idx ON rule_evidence (decision_id);
+
+-- How well each prompt agrees with you. Computed live, never stale.
+-- Uses the latest classification per item per prompt.
+CREATE VIEW prompt_performance AS
+WITH latest AS (
+  SELECT DISTINCT ON (prompt_id, job_id, lead_id) prompt_id, job_id, lead_id, is_match
+  FROM classifications
+  ORDER BY prompt_id, job_id, lead_id, created_at DESC
+), judged AS (
+  SELECT l.prompt_id, l.is_match, d.decision
+  FROM latest l
+  JOIN decisions d ON d.job_id = l.job_id OR d.lead_id = l.lead_id
+)
+SELECT p.id AS prompt_id, p.target, p.version, p.status,
+       count(j.decision)                                                   AS decided,
+       round(100.0 * count(*) FILTER (WHERE j.is_match = (j.decision = 'yes'))
+             / nullif(count(j.decision), 0), 1)                            AS agreement_pct,
+       count(*) FILTER (WHERE j.is_match AND j.decision = 'no')            AS false_positives,  -- wasted your time
+       count(*) FILTER (WHERE NOT j.is_match AND j.decision = 'yes')       AS false_negatives,  -- missed jobs
+       count(*) FILTER (WHERE NOT j.is_match)                              AS audited
+FROM prompts p
+LEFT JOIN judged j ON j.prompt_id = p.id
+GROUP BY p.id;
+
+-- What each filter rule rejected, and how many of those you'd have wanted.
+CREATE VIEW rule_impact AS
+SELECT r.id AS rule_id, r.applies_to, r.rule, r.kind, r.status,
+       count(c.id)                                     AS rejected,
+       count(d.id) FILTER (WHERE d.decision = 'yes')   AS rejected_but_liked   -- > 0 means the rule is wrong
+FROM learned_rules r
+LEFT JOIN classifications c ON c.rejected_by_rule_id = r.id
+LEFT JOIN decisions d ON d.job_id = c.job_id OR d.lead_id = c.lead_id
+GROUP BY r.id;
+
+
+-- ---------------------------------------------------------------------
+-- 6. Output: tailored CVs and applications
+-- ---------------------------------------------------------------------
+
+-- One tailored CV + cover letter per job, versioned.
+CREATE TABLE resumes (
+  id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  job_id       bigint NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  profile_id   bigint NOT NULL REFERENCES profile(id) ON DELETE CASCADE,
+  version      integer NOT NULL DEFAULT 1,
+  content      jsonb NOT NULL DEFAULT '{}',   -- free text only: {headline, summary}
+  cover_letter text,
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (job_id, profile_id, version),
+  UNIQUE (id, profile_id),   -- target for resume_skills / resume_experiences
+  UNIQUE (id, job_id)        -- target for applications
+);
+
+-- Which of your skills a CV shows, in order.
+-- (profile_id, skill_id) -> my_skills: a CV can't list a skill you don't claim.
+CREATE TABLE resume_skills (
+  resume_id  bigint NOT NULL,
+  skill_id   bigint NOT NULL,
+  profile_id bigint NOT NULL,
+  position   smallint NOT NULL,
+  PRIMARY KEY (resume_id, skill_id),
+  FOREIGN KEY (resume_id, profile_id) REFERENCES resumes(id, profile_id) ON DELETE CASCADE,
+  FOREIGN KEY (profile_id, skill_id)  REFERENCES my_skills(profile_id, skill_id)
+);
+
+-- Which experiences a CV shows, in order, with bullets reworded for that job.
+CREATE TABLE resume_experiences (
+  resume_id     bigint NOT NULL,
+  experience_id bigint NOT NULL,
+  profile_id    bigint NOT NULL,
+  position      smallint NOT NULL,
+  bullets       jsonb NOT NULL DEFAULT '[]',
+  PRIMARY KEY (resume_id, experience_id),
+  FOREIGN KEY (resume_id, profile_id)     REFERENCES resumes(id, profile_id) ON DELETE CASCADE,
+  FOREIGN KEY (experience_id, profile_id) REFERENCES experiences(id, profile_id)
+);
+
+-- What you actually sent. One application per job.
+-- (resume_id, job_id) -> resumes: the CV sent must be one made for this job.
+CREATE TABLE applications (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  job_id     bigint NOT NULL UNIQUE REFERENCES jobs(id) ON DELETE CASCADE,
+  resume_id  bigint NOT NULL,
+  applied_at timestamptz NOT NULL DEFAULT now(),
+  status     application_status NOT NULL DEFAULT 'applied',
+  history    jsonb NOT NULL DEFAULT '[]',   -- [{status, at, note}]
+  FOREIGN KEY (resume_id, job_id) REFERENCES resumes(id, job_id)
+);
+
+
+-- ---------------------------------------------------------------------
+-- 7. updated_at triggers
+-- ---------------------------------------------------------------------
+CREATE TRIGGER profile_updated_at     BEFORE UPDATE ON profile     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+CREATE TRIGGER experiences_updated_at BEFORE UPDATE ON experiences FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+CREATE TRIGGER companies_updated_at   BEFORE UPDATE ON companies   FOR EACH ROW EXECUTE FUNCTION set_updated_at();

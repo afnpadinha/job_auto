@@ -1,0 +1,26 @@
+# On going
+
+The current state of Job Scout. Updated after every step.
+
+## Done
+
+- Design docs: `docs/pipeline.md`, `docs/database.md`, `docs/view.md`
+- `db/schema.sql`: 23 tables, 2 views (`prompt_performance`, `rule_impact`), tested on Postgres 16
+- `docker-compose.yml` + `.env.example` for Postgres
+- `CLAUDE.md`, `write-code` and `commit` skills
+
+## Next
+
+1. Project skeleton: `pyproject.toml` (uv, Python 3.12), Ruff + pytest config, `src/job_scout/` package, test Postgres fixture
+2. DB connection helper (psycopg 3) + a smoke test against the test database
+3. `sources.yaml` + the sync into the `sources` table
+4. First source parser: Arbeitnow (API)
+
+## Open decisions
+
+- **LLM provider and model** for extraction, skills, classification and CV writing
+- **Review page framework:** Streamlit (fastest) or FastAPI + HTML (more control)
+- **Which proposed views to implement first** (essential ones: `review_queue`, `job_skill_match`, `source_health`)
+- **Schema:** `company_id` on `sources` for careers page sources
+- **brutkasten** RSS feed URL to confirm
+- **Thresholds to tune with real data:** match threshold, borderline band, dedupe similarity (~0.8), easy-gap weight (0.5)
