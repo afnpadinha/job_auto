@@ -1,0 +1,39 @@
+[project]
+name = "job-scout"
+version = "0.1.0"
+description = "Personal agent that finds tech jobs, classifies them against my CV and tracks applications."
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.29.0",
+    "psycopg[binary]>=3.3.9",
+    "pydantic>=2.14.4",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+# E/F: pycodestyle + pyflakes, I: import order, B: bugbear, UP: modern syntax,
+# D: docstrings (we require one per module and public function)
+select = ["E", "F", "I", "B", "UP", "D"]
+ignore = ["D203", "D213"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

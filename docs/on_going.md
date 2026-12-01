@@ -8,10 +8,11 @@ The current state of Job Scout. Updated after every step.
 - `db/schema.sql`: 23 tables, 2 views (`prompt_performance`, `rule_impact`), tested on Postgres 16
 - `docker-compose.yml` + `.env.example` for Postgres
 - `CLAUDE.md`, `write-code` and `commit` skills
+- Project skeleton (branch `setup`): `pyproject.toml` (uv, Ruff + pytest config), `uv.lock`, `src/job_scout/` package, one smoke test
 
 ## Next
 
-1. Project skeleton: `pyproject.toml` (uv, Python 3.12), Ruff + pytest config, `src/job_scout/` package, test Postgres fixture
+1. Test Postgres fixture (`job_scout_test` database with `db/schema.sql` loaded)
 2. DB connection helper (psycopg 3) + a smoke test against the test database
 3. `sources.yaml` + the sync into the `sources` table
 4. First source parser: Arbeitnow (API)
