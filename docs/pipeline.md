@@ -176,9 +176,10 @@ For a job you found yourself. It gets the same treatment as everything else.
 | 1. Paste | you | a link or the job text, in a box on the review page |
 | 2. Read | code / LLM | **link:** fetched and extracted like an ATS or careers page (LinkedIn links can't be fetched, so paste the text). **Text:** the LLM extracts title, company, location, hours and description. Saved under the `manual` source, with no `source_run` |
 | 3. Same steps | code / LLM | Dedupe → Enrich company → Extract skills → Classify (steps 3-6 of the jobs flow) |
-| 4. Review | you | **always shown, whatever the score**, with the full card right away |
+| 4. Review | you | **always shown, whatever the score**, with the full card right away and **yes pre-selected**: pasting a job usually means you want it. Confirm with one tap, or switch to no and give a reason |
 
 **Differences from scouted jobs**
+- **Processed on paste:** it runs through the steps as soon as you paste it, never on a schedule, so the `manual` source is skipped by the trigger (step 0).
 - **Already in the database:** dedupe finds it and shows the existing job, with your decision if you made one.
 - **No link:** `url` stays empty, and dedupe relies on the description hash and text similarity.
 - **Stronger learning signal:** a pasted job you say yes to that the classifier scored low is a clear miss. It counts as a false negative for the active prompt and goes to the learner as evidence.
