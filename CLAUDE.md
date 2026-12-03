@@ -62,7 +62,7 @@ When something is ambiguous or a design decision isn't in the docs, ask. Don't g
 - **No real LLM or network calls in tests.** Use fixtures and fakes.
 - **Respect sources:** no LinkedIn scraping (alert emails only), link back to Arbeitnow, keep Remotive to a few fetches a day, and stay inside each source's terms.
 - **The iCloud mail connection only opens the `Job Alerts` folder.**
-- **Never delete data** in pipeline code. Rejected and duplicate jobs are kept.
+- **Never delete data** in pipeline code. Rejected and duplicate jobs are kept. The one exception: postings not written mostly in English are dropped before they are saved (see the language gate in `docs/pipeline.md`).
 
 ## Commands
 

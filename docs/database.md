@@ -467,7 +467,7 @@ One row per posting found.
 | work_mode | work_mode | | |
 | employment_type | employment_type | | |
 | hours_min, hours_max | smallint | 1-80, min ≤ max | weekly hours range; null if not stated |
-| description | text | trigram index | |
+| description | text | trigram index | plain text with line breaks; any HTML is converted before saving, and the original stays in `raw` |
 | description_hash | text | indexed with company_id | hash of the cleaned description |
 | duplicate_of | bigint | FK → jobs, ≠ id | null = original; else the first job seen |
 | raw | jsonb | | original payload or `{"html": ...}`, saved before parsing |
@@ -482,7 +482,7 @@ One row per posting found.
 
 **Duplicate detection** (the same posting on two boards):
 1. Only compare jobs of the same company.
-2. Same `description_hash` (lowercased, HTML, punctuation and extra spaces removed) → duplicate.
+2. Same `description_hash` (lowercased, punctuation and extra spaces removed; the description is already plain text) → duplicate.
 3. Otherwise, `similarity(description)` from `pg_trgm` above a threshold **and** a matching title → duplicate. The title check stops jobs that only share company boilerplate from merging. In testing, a board adding one "Apply via..." line dropped similarity to 0.82, so start the threshold around 0.8 and tune it.
 
 A duplicate keeps its row, points to the original through `duplicate_of`, and is hidden from review. Decisions and applications go on the original.

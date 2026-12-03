@@ -4,15 +4,23 @@ The current step, what's next and what's still open. Updated after every step. W
 
 ## Current step
 
-- Error types on runs (branch `0`, not yet committed): new enum `run_error_type` (http_error, blocked, timeout, network, bad_response, other) and column `source_runs.error_type`, required together with `error`. `finish_run()` takes `error_type`. Schema change: `db/schema.sql` and `docs/database.md` updated together. 15 DB tests pass on a scratch Postgres 16, not yet on Docker. A later view (e.g. `source_errors`) can count errors per source and type per month
+- Arbeitnow parser (branch `1`, not yet committed), piece 1 of the fetch step: `src/job_scout/sources/models.py` (`JobPosting`, the common shape every source produces, plus `ParseFailure` and `ParseResult`) and `src/job_scout/sources/arbeitnow.py` (`parse_arbeitnow()`). Tested against a real sample in `tests/fixtures/arbeitnow_sample.json`, no network. Also read all 300 postings of a real page with 0 failures
+- Plain-text descriptions (branch `1`, not yet committed): `src/job_scout/text.py` `html_to_text()` turns HTML into plain text, keeping paragraphs, list items (`- `) and punctuation, dropping scripts and styles, and handling double-escaped HTML and tags cut off at the end. `parse_arbeitnow` stores it in `description`; the original HTML stays in `raw`. `pipeline.md` and `database.md` updated. Tests in `tests/test_text.py`
+- Language gate (branch `1`, not yet committed), piece 1b: `src/job_scout/pipeline/language.py`, `keep_english()` keeps only postings with at least half of their text in English (`ENGLISH_SHARE_MINIMUM = 0.5`, one constant) and drops the rest before they are saved. Uses `lingua-language-detector` with six languages, local, no LLM. On a real page of 300 postings it keeps 192 and drops 108 (84 German, 22 French, 2 Dutch). The detector is noisy on short English text (a plain paragraph scored 0.69), so the limit leans towards keeping. `pipeline.md` and the "never delete" rule in `CLAUDE.md` updated. Tests in `tests/pipeline/test_language.py`. Not wired into a fetch step yet
+- Decided for Arbeitnow: `remote: true` becomes `remote`, anything else stays empty (Arbeitnow does not say onsite or hybrid). `job_types` maps to `employment_type` only for clear labels, the rest stays empty for the LLM fallback. `description` is plain text
+- To do when we reach the email source: most alert emails only have a link, so `JobPosting.description` must become optional (job marked partial) and a step must fetch the text from the company page
 
 ## Next
 
-1. First source parser: Arbeitnow (API), plus the fetch step that calls the Trigger functions. Rules for it:
+1. Rest of the Arbeitnow fetch step. Rules for it:
+   - piece 2: the HTTP call (pages, a clear `error_type` per failure)
+   - piece 3: the step that joins `start_run`, fetch, parse, save to `jobs`, `finish_run`
    - `source_runs.failed` = postings in that run that could not be read. `source_runs.error` = the whole run failed.
    - always log **why**: `error` gets the specific reason (status code, timeout, exception message), never just "failed". A posting that can't be read gets its reason in `jobs.last_error`
+   - a link back to Arbeitnow wherever its jobs are shown (their terms)
 2. The 15-minute worker loop, once there is a parser to run
 3. Skip sources that have no parser module (warning), once the first parser exists
+4. A view such as `source_errors` to count errors per source and type per month
 
 ## Open decisions
 

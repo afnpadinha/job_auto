@@ -5,6 +5,7 @@ description = "Personal agent that finds tech jobs, classifies them against my C
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.29.0",
+    "lingua-language-detector>=2.2.0",
     "psycopg[binary]>=3.3.9",
     "pydantic>=2.14.4",
     "pyyaml>=6.0.4",

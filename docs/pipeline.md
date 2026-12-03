@@ -87,6 +87,7 @@ The agent connects to `imap.mail.me.com:993` and only ever opens that one folder
 | api | GET with your filters, paging through results |
 | email | open `Job Alerts`, read new emails, move them to `Processed` |
 | ats | GET the company's job feed |
+| Language gate | right after parsing: only **English** postings are kept. A posting with less than half of its title + description in English (German, French, Dutch...) is dropped before it is saved, and never enters the pipeline. It still counts in `found`, not in `new`. Detected by a local detector (no LLM) that splits the text by language. It leans towards keeping: a text whose language can't be detected is kept. This is the one case where a posting is not kept; the classifier's "requires German" filter rule is separate |
 | Writes | `source_runs` counts: found, new, failed, error |
 | On failure | the run records the error. Three failed runs in a row show a warning on the review page (`source_health`) |
 
@@ -94,7 +95,7 @@ The agent connects to `imap.mail.me.com:993` and only ever opens that one folder
 | | |
 |---|---|
 | Who | code first, LLM as fallback |
-| api / ats | fields map straight onto the job |
+| api / ats | fields map straight onto the job. The description is converted from HTML to **plain text** (line breaks, list items and punctuation kept); the original HTML stays in `raw` |
 | email | title, company, location and link come from the email. The full description is fetched from the company's ATS or careers page. If none is found, the email snippet is used and the job is marked partial |
 | Messy text | hours, work mode and contract type are read by the LLM |
 | Writes | `jobs`, with `raw` always saved |
