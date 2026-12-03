@@ -16,6 +16,7 @@ import pytest
 
 from job_scout.pipeline import fetch
 from job_scout.pipeline.fetch import FetchOutcome, fetch_arbeitnow
+from job_scout.pipeline.trigger import close_abandoned_runs
 from job_scout.sources.errors import FetchError
 
 Handler = Callable[[httpx.Request], httpx.Response]
@@ -315,6 +316,58 @@ def test_an_error_while_saving_rolls_back_every_posting_and_is_logged(
         "RuntimeError: database broke",
         "other",
     )
+
+
+# ---- a run that was closed while its worker was slow ---------------------------------------
+
+
+def test_a_page_that_arrives_after_the_run_was_closed_as_abandoned_is_discarded(
+    test_db_url: str, source_id: int
+) -> None:
+    def slow_server(request: httpx.Request) -> httpx.Response:
+        # While this worker waits for the network, another cycle decides it has crashed.
+        with psycopg.connect(test_db_url) as other:
+            other.execute("UPDATE source_runs SET started_at = now() - interval '2 hours'")
+            assert close_abandoned_runs(other) == 1
+        return httpx.Response(200, json={"data": [item("a"), item("b")]})
+
+    outcome = run_fetch(test_db_url, source_id, client_for(slow_server))
+
+    assert outcome is not None
+    assert isinstance(outcome.error, FetchError)
+    assert job_count(test_db_url, source_id) == 0  # the late page was not saved
+    finished, found, new, failed, error, error_type = run_row(test_db_url, outcome.run_id)
+    assert (finished, found, new, failed, error_type) == (True, 0, 0, 0, "other")
+    assert error == "abandoned: run was still open after 12 minutes"  # the record is intact
+
+
+def test_the_abandon_sweep_cannot_close_a_run_while_its_postings_are_being_saved(
+    test_db_url: str, source_id: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sweeps: list[int] = []
+    real_save = fetch.save_posting
+
+    def sweep_in_the_middle_of_the_save(*args: Any, **kwargs: Any) -> bool:
+        if not sweeps:  # once, while this worker's transaction holds its run's lock
+            with psycopg.connect(test_db_url) as other:
+                other.execute("SET lock_timeout = '3s'")  # waiting would fail, not hang
+                sweeps.append(close_abandoned_runs(other))
+        return real_save(*args, **kwargs)
+
+    def server(request: httpx.Request) -> httpx.Response:
+        with psycopg.connect(test_db_url) as other:  # the run now looks old, but is still open
+            other.execute("UPDATE source_runs SET started_at = now() - interval '2 hours'")
+        return httpx.Response(200, json={"data": [item("a"), item("b")]})
+
+    monkeypatch.setattr(fetch, "save_posting", sweep_in_the_middle_of_the_save)
+
+    outcome = run_fetch(test_db_url, source_id, client_for(server))
+
+    assert sweeps == [0]  # the sweep skipped it: its worker is alive and saving
+    assert outcome is not None
+    assert outcome.error is None
+    assert run_row(test_db_url, outcome.run_id) == (True, 2, 2, 0, None, None)
+    assert job_count(test_db_url, source_id) == 2
 
 
 # ---- a source that is already running ------------------------------------------------------

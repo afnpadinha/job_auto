@@ -14,7 +14,7 @@ import psycopg
 
 from job_scout.pipeline.language import keep_english
 from job_scout.pipeline.save import save_failure, save_posting
-from job_scout.pipeline.trigger import finish_run, start_run
+from job_scout.pipeline.trigger import finish_run, lock_open_run, start_run
 from job_scout.sources.arbeitnow import fetch_page, parse_arbeitnow
 from job_scout.sources.errors import FetchError, RunErrorType
 
@@ -90,6 +90,12 @@ def _fetch_and_save(
     failed = len(parsed.failures)
 
     with conn.transaction():
+        # Locked until this transaction ends, so the abandon sweep cannot close the run while
+        # we save. If it already did, our page is late: save nothing and leave its record.
+        if not lock_open_run(conn, run_id):
+            raise FetchError(
+                "other", "the run was closed as abandoned before its postings were saved"
+            )
         # Each posting gets its own savepoint: a value the database cannot store (such as
         # a NUL character) loses that posting only, not the whole page. Other database
         # errors are bugs and are not caught here.
@@ -117,5 +123,6 @@ def _close_failed(
 ) -> None:
     """Close the run as failed and commit, after dropping anything half saved."""
     conn.rollback()
-    finish_run(conn, run_id, error=reason[:MAX_ERROR_LENGTH], error_type=error_type)
+    if not finish_run(conn, run_id, error=reason[:MAX_ERROR_LENGTH], error_type=error_type):
+        logger.warning("Run %s was already closed, keeping its record (%s)", run_id, reason)
     conn.commit()

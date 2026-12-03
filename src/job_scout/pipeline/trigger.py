@@ -71,6 +71,10 @@ def close_abandoned_runs(conn: psycopg.Connection, max_age: timedelta = MAX_RUN_
     would block that source forever. Call this before picking due sources. A closed run
     counts as a failure in `source_health`.
 
+    A run whose row is locked is skipped: its worker holds that lock while it saves (see
+    `lock_open_run`), so it is alive. A worker that was only slow before saving finds its
+    run closed when it gets there and discards its result.
+
     Args:
         conn: An open connection.
         max_age: How long a run may stay open before it counts as abandoned.
@@ -83,11 +87,30 @@ def close_abandoned_runs(conn: psycopg.Connection, max_age: timedelta = MAX_RUN_
         """
         UPDATE source_runs
            SET finished_at = now(), error = %s, error_type = 'other'
-         WHERE finished_at IS NULL AND started_at < now() - %s
+         WHERE id IN (SELECT id FROM source_runs
+                      WHERE finished_at IS NULL AND started_at < now() - %s
+                      FOR UPDATE SKIP LOCKED)
         """,
         (f"abandoned: run was still open after {minutes} minutes", max_age),
     )
     return cur.rowcount
+
+
+def lock_open_run(conn: psycopg.Connection, run_id: int) -> bool:
+    """Lock a run's row and say whether the run is still open.
+
+    Call it first thing in the transaction that saves a run's postings. The lock is held until
+    that transaction ends, so the abandon sweep cannot close the run in the middle of the
+    save. If the run was already closed (by the sweep, while this worker was slow), the
+    worker's postings are late and must not be saved.
+
+    Returns:
+        True if the run is open and now locked, False if it is closed or does not exist.
+    """
+    row = conn.execute(
+        "SELECT 1 FROM source_runs WHERE id = %s AND finished_at IS NULL FOR UPDATE", (run_id,)
+    ).fetchone()
+    return row is not None
 
 
 def finish_run(
@@ -99,8 +122,11 @@ def finish_run(
     failed: int = 0,
     error: str | None = None,
     error_type: RunErrorType | None = None,
-) -> None:
-    """Close a run with its counts. A run with an `error` counts as failed.
+) -> bool:
+    """Close a run with its counts, if it is still open. A run with an `error` counts as failed.
+
+    A run that is already closed is left exactly as it is, so the abandonment record written
+    by `close_abandoned_runs` is never overwritten by a worker that finishes late.
 
     Args:
         conn: An open connection.
@@ -111,6 +137,9 @@ def finish_run(
         error: The readable reason the whole run failed, if it did.
         error_type: The category of that failure. Must be given together with `error`.
 
+    Returns:
+        True if this call closed the run, False if it was already closed.
+
     Raises:
         ValueError: If there is no run with this id.
         psycopg.errors.CheckViolation: If only one of `error` and `error_type` is given.
@@ -120,9 +149,12 @@ def finish_run(
         UPDATE source_runs
            SET finished_at = now(), found = %s, new = %s, failed = %s,
                error = %s, error_type = %s
-         WHERE id = %s
+         WHERE id = %s AND finished_at IS NULL
         """,
         (found, new, failed, error, error_type, run_id),
     )
-    if cur.rowcount == 0:
+    if cur.rowcount == 1:
+        return True
+    if conn.execute("SELECT 1 FROM source_runs WHERE id = %s", (run_id,)).fetchone() is None:
         raise ValueError(f"No source run with id {run_id}")
+    return False

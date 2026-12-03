@@ -7,7 +7,7 @@ from threading import Barrier
 import psycopg
 import pytest
 
-from job_scout.pipeline.trigger import close_abandoned_runs, finish_run, start_run
+from job_scout.pipeline.trigger import close_abandoned_runs, finish_run, lock_open_run, start_run
 
 ROUNDS = 10
 
@@ -111,3 +111,46 @@ def test_two_workers_closing_the_same_abandoned_run_close_it_once(
 
     # every stale run is closed by exactly one of the two workers, never by both
     assert sum(closed) == len(committed_sources)
+
+
+def test_the_abandon_sweep_skips_a_run_whose_worker_is_saving_and_closes_it_afterwards(
+    test_db_url: str, committed_sources: list[int]
+) -> None:
+    source_id = committed_sources[0]
+    with psycopg.connect(test_db_url) as conn:
+        row = conn.execute(
+            "INSERT INTO source_runs (source_id, started_at) "
+            "VALUES (%s, now() - interval '2 hours') RETURNING id",
+            (source_id,),
+        ).fetchone()
+        assert row is not None
+        run_id = row[0]
+
+    with psycopg.connect(test_db_url) as worker, psycopg.connect(test_db_url) as cleaner:
+        cleaner.execute("SET lock_timeout = '3s'")  # a sweep that waited would fail, not hang
+        assert lock_open_run(worker, run_id) is True  # the worker is saving: its lock is held
+
+        assert close_abandoned_runs(cleaner) == 0  # skipped, not waited for, not closed
+        cleaner.commit()
+
+        worker.commit()  # the worker is done saving and lets go
+        assert close_abandoned_runs(cleaner) == 1  # now it is only an old open run again
+
+
+def test_a_worker_that_finds_its_run_closed_while_it_was_slow_is_told_so(
+    test_db_url: str, committed_sources: list[int]
+) -> None:
+    with psycopg.connect(test_db_url) as worker:
+        run_id = start_run(worker, committed_sources[0])
+        assert run_id is not None
+        worker.commit()
+        with psycopg.connect(test_db_url) as cleaner:  # meanwhile, another cycle closes it
+            cleaner.execute(
+                "UPDATE source_runs SET started_at = now() - interval '2 hours' WHERE id = %s",
+                (run_id,),
+            )
+            assert close_abandoned_runs(cleaner) == 1
+            cleaner.commit()
+
+        assert lock_open_run(worker, run_id) is False
+        assert finish_run(worker, run_id, found=1) is False

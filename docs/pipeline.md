@@ -78,11 +78,12 @@ The agent connects to `imap.mail.me.com:993` and only ever opens that one folder
 | Who | code |
 | When | every 15 minutes (`pipeline/runner.py`, started with `python -m job_scout`). A cycle that is still running is never cut short: the next one starts 15 minutes after it ends |
 | Before | sync `sources.yaml` into `sources` (see Sources, below). A bad file is logged and the cycle runs with what the database has |
-| First | close runs left open for more than 12 minutes (a crashed worker) as failed, "abandoned", so their source is not blocked forever |
+| First | close runs left open for more than 12 minutes (a crashed worker) as failed, "abandoned", so their source is not blocked forever. A run whose row is locked is skipped: its worker is saving, so it is alive |
 | Then | fetch the due sources side by side (at most 4 at a time, one thread and one database connection each). A due source with no parser is skipped with a warning. A source that fails does not stop the others: its error is logged and kept in its run<br>When the fetches are done, **dedupe runs on every new job**, also when nothing was fetched, so a failed dedupe is picked up by the next cycle. A dedupe error is logged and kept in the cycle report; the fetched jobs stay saved |
 | Stopping | SIGTERM (`docker stop`) or Ctrl+C: the running cycle finishes, the wait between cycles ends at once, no run is left open. A crashed cycle (database down, a bug) is logged and the loop tries again next time |
 | Reads | `source_health WHERE is_due` |
 | Writes | one `source_runs` row per due source, committed straight away before fetching |
+| Run ownership | the save transaction locks its own run row first and holds the lock until it commits. If the run was closed as abandoned while the worker was slow, the late page is discarded and the abandonment record is left as it is: closing a run only works while it is open |
 | One at a time | the open run row is the lock: the database allows one unfinished run per source, so if two workers pick the same source, one gets the run and the other skips it |
 
 ### 1. Fetch

@@ -3,7 +3,13 @@ from datetime import timedelta
 import psycopg
 import pytest
 
-from job_scout.pipeline.trigger import close_abandoned_runs, due_sources, finish_run, start_run
+from job_scout.pipeline.trigger import (
+    close_abandoned_runs,
+    due_sources,
+    finish_run,
+    lock_open_run,
+    start_run,
+)
 
 
 def add_source(db: psycopg.Connection, name: str, method: str = "api", active: bool = True) -> int:
@@ -213,3 +219,44 @@ def test_an_abandoned_run_counts_as_a_failure_in_source_health(db: psycopg.Conne
         (source_id,),
     ).fetchone()
     assert health == (None, 1)
+
+
+def test_lock_open_run_is_true_for_an_open_run(db: psycopg.Connection) -> None:
+    run_id = start_run(db, add_source(db, "demo"))
+    assert run_id is not None
+
+    assert lock_open_run(db, run_id) is True
+
+
+def test_lock_open_run_is_false_for_a_finished_run_an_abandoned_run_and_an_unknown_one(
+    db: psycopg.Connection,
+) -> None:
+    finished = start_run(db, add_source(db, "finished"))
+    assert finished is not None
+    finish_run(db, finished)
+    abandoned = open_run_started(db, add_source(db, "abandoned"), age=timedelta(hours=2))
+    close_abandoned_runs(db)
+
+    assert lock_open_run(db, finished) is False
+    assert lock_open_run(db, abandoned) is False
+    assert lock_open_run(db, -1) is False
+
+
+def test_finish_run_says_it_closed_the_run(db: psycopg.Connection) -> None:
+    run_id = start_run(db, add_source(db, "demo"))
+    assert run_id is not None
+
+    assert finish_run(db, run_id, found=1) is True
+
+
+def test_finish_run_leaves_a_run_that_is_already_closed_exactly_as_it_is(
+    db: psycopg.Connection,
+) -> None:
+    run_id = open_run_started(db, add_source(db, "demo"), age=timedelta(hours=2))
+    close_abandoned_runs(db)
+    before = db.execute("SELECT * FROM source_runs WHERE id = %s", (run_id,)).fetchone()
+
+    assert finish_run(db, run_id, found=300, new=300) is False
+    assert finish_run(db, run_id, error="late failure", error_type="network") is False
+
+    assert db.execute("SELECT * FROM source_runs WHERE id = %s", (run_id,)).fetchone() == before
