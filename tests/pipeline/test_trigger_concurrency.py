@@ -7,7 +7,7 @@ from threading import Barrier
 import psycopg
 import pytest
 
-from job_scout.pipeline.trigger import finish_run, start_run
+from job_scout.pipeline.trigger import close_abandoned_runs, finish_run, start_run
 
 ROUNDS = 10
 
@@ -83,3 +83,31 @@ def test_a_finished_run_lets_the_next_worker_claim_the_source(
     with psycopg.connect(test_db_url) as other:
         assert start_run(other, source_id) is not None
         other.commit()
+
+
+def close_abandoned(test_db_url: str, barrier: Barrier) -> int:
+    """One worker: its own connection, waits for the other, then closes abandoned runs."""
+    with psycopg.connect(test_db_url) as conn:
+        barrier.wait(timeout=10)
+        closed = close_abandoned_runs(conn)
+        conn.commit()
+        return closed
+
+
+def test_two_workers_closing_the_same_abandoned_run_close_it_once(
+    test_db_url: str, committed_sources: list[int]
+) -> None:
+    with psycopg.connect(test_db_url) as conn:
+        for source_id in committed_sources:
+            conn.execute(
+                "INSERT INTO source_runs (source_id, started_at) "
+                "VALUES (%s, now() - interval '2 hours')",
+                (source_id,),
+            )
+    barrier = Barrier(2)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(close_abandoned, test_db_url, barrier) for _ in range(2)]
+        closed = [future.result() for future in futures]
+
+    # every stale run is closed by exactly one of the two workers, never by both
+    assert sum(closed) == len(committed_sources)

@@ -23,6 +23,10 @@ Say which files you'll create or change, what they'll do, and why this step come
 - Python 3.12, managed with uv. Add dependencies with `uv add <pkg>` (`uv add --dev` for dev tools), never by hand-editing the lockfile.
 - **Type hints on every function,** parameters and return. Use modern syntax: `list[str]`, `X | None`.
 - **Small functions that do one thing.** Keep logic pure where possible (input in, output out) and push I/O (DB, HTTP, IMAP, LLM) to the edges, so the logic is testable.
+- **Reuse existing code.** Before writing a function or class, look for an existing one that already does the job. Reuse it when its behaviour fits. If two callers share the same logic, extract that logic into one function and preserve the behaviour each caller relies on.
+- **Use OOP where it clarifies responsibilities.** Use a class when related operations share state or depend on the same resource, such as a source transformations, such as parsing a date, as functions.
+- **Use threads for independent I/O-bound work.** When several independent operations spend most of their time waiting, consider a bounded `ThreadPoolExecutor`. Choose the worker limit according to the source's rate limits and the available resources. Collect every worker's result so failures are handled and recorded.
+- **Prevent race conditions by design.** Give each worker its own inputs and return its result to the caller for aggregation. If workers must modify shared state, protect the whole read–modify–write operation with a lock. For database work, give each concurrent transaction its own connection and enforce cross-worker guarantees with database constraints or atomic SQL. Never rely on a separate “check, then insert” to prevent duplicates.
 - **Names over comments:** clear names first.
 - **Docstrings:** one per module (what it's for) and one per public function (what it does, args, returns, raises). Short, Google style.
 - **Comments only for *why*:** a non-obvious decision, a source quirk, a trade-off. Never restate what the code does.
@@ -47,6 +51,7 @@ Say which files you'll create or change, what they'll do, and why this step come
 
 ## 4. Test it
 
+- **Concurrency:** When a step introduces threads, test what must remain true if two workers act at the same time. For example, submit the same source job twice and verify that only one row is stored. Use a barrier or event to coordinate workers at the relevant point. Avoid timing-based tests that depend on `sleep()`. Also verify that a worker failure reaches the caller or is recorded as the step requires.
 - Write pytest tests **with the code, in the same step,** mirroring the `src/` layout under `tests/`.
 - **Logic:** plain unit tests, with edge cases (empty input, missing fields, weird formats).
 - **Database:** test against a real test Postgres (a separate `job_scout_test` database with `db/schema.sql` loaded fresh for the test session). Each test runs in a transaction that is rolled back.

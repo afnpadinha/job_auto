@@ -1,7 +1,9 @@
+from datetime import timedelta
+
 import psycopg
 import pytest
 
-from job_scout.pipeline.trigger import due_sources, finish_run, start_run
+from job_scout.pipeline.trigger import close_abandoned_runs, due_sources, finish_run, start_run
 
 
 def add_source(db: psycopg.Connection, name: str, method: str = "api", active: bool = True) -> int:
@@ -134,3 +136,80 @@ def test_finish_run_needs_error_and_type_together(
 def test_finish_run_rejects_an_unknown_run(db: psycopg.Connection) -> None:
     with pytest.raises(ValueError, match="No source run with id"):
         finish_run(db, run_id=-1)
+
+
+def open_run_started(db: psycopg.Connection, source_id: int, age: timedelta) -> int:
+    """Insert a run that was started `age` ago and is still open."""
+    row = db.execute(
+        "INSERT INTO source_runs (source_id, started_at) VALUES (%s, now() - %s) RETURNING id",
+        (source_id, age),
+    ).fetchone()
+    assert row is not None
+    return row[0]
+
+
+def test_close_abandoned_runs_closes_an_old_open_run_as_failed(db: psycopg.Connection) -> None:
+    run_id = open_run_started(db, add_source(db, "demo"), age=timedelta(hours=2))
+
+    assert close_abandoned_runs(db) == 1
+
+    row = db.execute(
+        "SELECT finished_at IS NOT NULL, error, error_type FROM source_runs WHERE id = %s",
+        (run_id,),
+    ).fetchone()
+    assert row == (True, "abandoned: run was still open after 12 minutes", "other")
+
+
+def test_close_abandoned_runs_leaves_a_recent_open_run_alone(db: psycopg.Connection) -> None:
+    source_id = add_source(db, "demo")
+    run_id = start_run(db, source_id)
+
+    assert close_abandoned_runs(db) == 0
+
+    row = db.execute("SELECT finished_at FROM source_runs WHERE id = %s", (run_id,)).fetchone()
+    assert row == (None,)
+
+
+def test_close_abandoned_runs_does_not_touch_a_finished_run(db: psycopg.Connection) -> None:
+    run_id = open_run_started(db, add_source(db, "demo"), age=timedelta(hours=5))
+    finish_run(db, run_id, found=3, new=1)
+    before = db.execute(
+        "SELECT finished_at, error, found, new FROM source_runs WHERE id = %s", (run_id,)
+    ).fetchone()
+
+    assert close_abandoned_runs(db) == 0
+
+    after = db.execute(
+        "SELECT finished_at, error, found, new FROM source_runs WHERE id = %s", (run_id,)
+    ).fetchone()
+    assert after == before
+
+
+def test_close_abandoned_runs_uses_the_age_it_is_given(db: psycopg.Connection) -> None:
+    open_run_started(db, add_source(db, "demo"), age=timedelta(minutes=5))
+
+    assert close_abandoned_runs(db) == 0  # younger than the default 12 minutes
+    assert close_abandoned_runs(db, max_age=timedelta(minutes=2)) == 1
+
+
+def test_a_source_can_be_started_again_after_its_run_was_abandoned(db: psycopg.Connection) -> None:
+    source_id = add_source(db, "demo")
+    open_run_started(db, source_id, age=timedelta(hours=2))
+    assert start_run(db, source_id) is None  # the stale run still blocks it
+
+    close_abandoned_runs(db)
+
+    assert start_run(db, source_id) is not None
+
+
+def test_an_abandoned_run_counts_as_a_failure_in_source_health(db: psycopg.Connection) -> None:
+    source_id = add_source(db, "demo")
+    open_run_started(db, source_id, age=timedelta(hours=2))
+
+    close_abandoned_runs(db)
+
+    health = db.execute(
+        "SELECT last_success_at, consecutive_failures FROM source_health WHERE source_id = %s",
+        (source_id,),
+    ).fetchone()
+    assert health == (None, 1)

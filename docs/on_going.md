@@ -4,22 +4,18 @@ The current step, what's next and what's still open. Updated after every step. W
 
 ## Current step
 
-- One run per source at a time (branch `1`, not yet committed). Schema: unique index `source_runs_one_open_uq` on `source_runs (source_id) WHERE finished_at IS NULL`, so a source has at most one unfinished run (`schema.sql`, `database.md`, `pipeline.md` updated). `start_run()` now returns `int | None`: None means the source is already running and the caller must skip it. It still does not commit; the caller commits right after, so others see the claim. Tests: 3 more in `test_trigger.py` and `test_trigger_concurrency.py` (two threads with their own connections and a barrier, 10 rounds, exactly one winner each; checked that it fails with 2 winners when the index is removed). Passed on a scratch Postgres 16, not yet on Docker. **Known gap:** a crash leaves an unfinished run that blocks its source, so the next step is closing runs left open too long
+- Arbeitnow fetch step, piece 3b (branch `2`, not yet committed). `pipeline/fetch.py`: `fetch_arbeitnow(conn, client, source_id)` claims the source with `start_run` and commits, fetches one page, parses it, keeps English postings, then saves the postings and closes the run with `finish_run` in one transaction (counts always match what was saved). Returns a `FetchOutcome` (run_id, found, new, failed, dropped, error), or None if the source is already being fetched (no request is made). `found` counts everything the API returned including the dropped non-English postings; `new` the inserted jobs; `failed` the unreadable postings plus any posting the database cannot store (a NUL character): each posting has its own savepoint, so such a posting loses only itself and is logged. A `FetchError` closes the run with its type and reason; anything unexpected rolls back the saves, closes the run as `other` with the exception text, and is re-raised. Tests in `tests/pipeline/test_fetch.py` (15, fake HTTP, real Postgres, they commit and clean up after themselves), including a second worker skipping a source while the first is mid-fetch (coordinated with events, no sleeps). Passed on a scratch Postgres 16, not yet on Docker; four deliberate bugs in the step were each caught. Not called from anywhere yet: the worker loop will call it
 - Decided: fetch only the first page per run for now (the API says it updates hourly and asks not to abuse it), add paging later if jobs are missed
-- Decided: the fetch step commits in pieces, not once at the end: (1) claim the source with `start_run` and commit, (2) save the postings in one transaction, (3) close the run with `finish_run` and commit, also when the fetch failed, so the log row is never lost
+- Decided: a startup is usually at an early stage (pre-seed to Series A) and a scaleup at a later one (Series B or later), but the border is fuzzy. The database only refuses the clear contradictions (a startup at `series_c_plus`, a scaleup at `pre_seed` or `seed`). The prompt that fills in companies should carry the "usually" guidance
+- Decided: the fetch step commits twice: (1) claim the source with `start_run` and commit, so others see it; (2) save the postings and close the run with `finish_run` in one transaction. A failed run is closed and committed in its own step, so its log row is never lost
 
 ## Next
 
-1. Close abandoned runs: a function that closes a run left open for more than an hour (a crash) as failed, error "abandoned", before a new one starts. Needs an `error_type`: probably `other`
-2. Piece 3b of the Arbeitnow fetch step: the step that joins `start_run`, `fetch_page`, `parse_arbeitnow`, the language gate, the save functions and `finish_run`. Rules for it:
-   - `source_runs.failed` = postings in that run that could not be read. `source_runs.error` = the whole run failed, with its `error_type`.
-   - always log **why**: `error` gets the specific reason, never just "failed". A posting that can't be read gets its reason in `jobs.last_error`
-   - postings dropped by the language gate count in `found`, not in `new`
-   - a link back to Arbeitnow wherever its jobs are shown (their terms)
-3. The 15-minute worker loop, once there is a parser to run
-4. Skip sources that have no parser module (warning), once the first parser exists
-5. A view such as `source_errors` to count errors per source and type per month
-6. When we reach the email source: most alert emails only have a link, so `JobPosting.description` must become optional (job marked partial) and a step must fetch the text from the company page
+1. A link back to Arbeitnow wherever its jobs are shown (their terms): when the review page exists
+2. The 15-minute worker loop, once there is a parser to run
+3. Skip sources that have no parser module (warning), once the first parser exists
+4. A view such as `source_errors` to count errors per source and type per month
+5. When we reach the email source: most alert emails only have a link, so `JobPosting.description` must become optional (job marked partial) and a step must fetch the text from the company page
 
 ## Open decisions
 

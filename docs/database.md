@@ -408,7 +408,7 @@ Facts about a company only. Your pursuit of it lives in `leads`.
 | website, careers_url | text | | where to look |
 | about | text | | fetched site text, used for cover letter hooks |
 | company_type | company_type | indexed | startup, scaleup, corporate, agency... |
-| stage | company_stage | only for startups and scaleups, except `public` | funding stage; null for private established companies |
+| stage | company_stage | a stage other than `public` needs `company_type` startup or scaleup (an empty type is refused); `public` is allowed for any company | funding stage; null for private established companies. Whoever sets a stage sets the type in the same step. Only clear contradictions are refused: a startup is never `series_c_plus`, a scaleup is never `pre_seed` or `seed`. `series_a`, `series_b` and `bootstrapped` fit both types |
 | size_band | size_band | | headcount range |
 | founded_year | smallint | 1000-2100 | |
 | funding | jsonb | NN, default `[]` | `[{round, amount, date, source}]` |
@@ -450,7 +450,7 @@ The logbook: one row each time a source is checked.
 
 Unique `(id, source_id)` lets jobs and leads check that their run and source agree.
 
-A source can have only **one unfinished run** (`finished_at` empty) at a time: a unique index on `source_id` where `finished_at IS NULL`. The open row is the lock. A worker claims a source by inserting its run row before fetching, and the database rejects a second worker's insert, so two workers can never fetch the same source at once. The row stays open until `finish_run` closes it.
+A source can have only **one unfinished run** (`finished_at` empty) at a time: a unique index on `source_id` where `finished_at IS NULL`. The open row is the lock. A worker claims a source by inserting its run row before fetching, and the database rejects a second worker's insert, so two workers can never fetch the same source at once. The row stays open until `finish_run` closes it. If a worker crashes, the row would stay open and block its source, so a run left open for more than 12 minutes is closed as failed: `error` "abandoned: run was still open after 12 minutes", `error_type` `other`.
 
 **Used for:** scheduling (last run vs `fetch_every`), health ("3 failed runs in a row") and tracing which run found a job. The view `source_health` computes both; see `view.md`.
 

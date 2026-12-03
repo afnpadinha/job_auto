@@ -4,11 +4,18 @@ None of these functions commit. The caller owns the transaction.
 """
 
 from dataclasses import dataclass
+from datetime import timedelta
 
 import psycopg
 from psycopg.rows import class_row
 
 from job_scout.sources.errors import RunErrorType
+
+# A fetch has a 20 second timeout per request, so a run still open after 12 minutes means the
+# worker crashed. It stays under the 15 minute worker cycle, so a crashed source is freed by
+# the next cycle. Closing a run that is still alive would let a second worker fetch the same
+# source, so do not go much lower.
+MAX_RUN_AGE = timedelta(minutes=12)
 
 
 @dataclass(frozen=True)
@@ -55,6 +62,32 @@ def start_run(conn: psycopg.Connection, source_id: int) -> int | None:
         (source_id,),
     ).fetchone()
     return None if row is None else row[0]
+
+
+def close_abandoned_runs(conn: psycopg.Connection, max_age: timedelta = MAX_RUN_AGE) -> int:
+    """Close runs that were left open by a crash, so their source can be fetched again.
+
+    The open run row blocks its source (see `start_run`), so a worker that dies mid-run
+    would block that source forever. Call this before picking due sources. A closed run
+    counts as a failure in `source_health`.
+
+    Args:
+        conn: An open connection.
+        max_age: How long a run may stay open before it counts as abandoned.
+
+    Returns:
+        How many runs were closed.
+    """
+    minutes = int(max_age.total_seconds() // 60)
+    cur = conn.execute(
+        """
+        UPDATE source_runs
+           SET finished_at = now(), error = %s, error_type = 'other'
+         WHERE finished_at IS NULL AND started_at < now() - %s
+        """,
+        (f"abandoned: run was still open after {minutes} minutes", max_age),
+    )
+    return cur.rowcount
 
 
 def finish_run(

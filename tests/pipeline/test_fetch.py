@@ -1,0 +1,355 @@
+"""The Arbeitnow fetch step against a real test Postgres, with a fake HTTP server.
+
+The step commits by itself, so these tests commit real rows. The `source_id` fixture
+deletes everything it created afterwards, to keep other tests clean.
+"""
+
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from typing import Any
+from uuid import uuid4
+
+import httpx
+import psycopg
+import pytest
+
+from job_scout.pipeline import fetch
+from job_scout.pipeline.fetch import FetchOutcome, fetch_arbeitnow
+from job_scout.sources.errors import FetchError
+
+Handler = Callable[[httpx.Request], httpx.Response]
+
+ENGLISH_TEXT = (
+    "We are looking for an experienced software engineer to join our team in Berlin. "
+    "You will build modern web applications and work closely with your colleagues. "
+    "We offer a flexible work model, regular training and a friendly environment. "
+    "Please send us your complete application documents."
+)
+GERMAN_TEXT = (
+    "Wir suchen einen erfahrenen Softwareentwickler für unser Team in Berlin. "
+    "Du entwickelst moderne Webanwendungen und arbeitest eng mit den Kollegen zusammen. "
+    "Wir bieten dir ein flexibles Arbeitsmodell, regelmäßige Weiterbildungen und ein "
+    "freundliches Umfeld. Bitte sende uns deine vollständigen Bewerbungsunterlagen."
+)
+
+
+# ---- helpers -------------------------------------------------------------------------------
+
+
+def item(slug: str, *, company: str = "Acme", text: str = ENGLISH_TEXT, **changes: Any) -> dict:
+    """One posting shaped like the Arbeitnow API returns it."""
+    base: dict[str, Any] = {
+        "slug": slug,
+        "company_name": company,
+        "title": "Python Developer",
+        "description": f"<p>{text}</p>",
+        "remote": True,
+        "url": f"https://www.arbeitnow.com/jobs/{slug}",
+        "tags": [],
+        "job_types": [],
+        "location": "Berlin",
+        "created_at": 1764700000,
+    }
+    return base | changes
+
+
+def client_for(handler: Handler) -> httpx.Client:
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def client_returning(items: list[dict]) -> tuple[httpx.Client, list[httpx.Request]]:
+    """A client that serves one page of postings, and the list of requests it received."""
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json={"data": items})
+
+    return client_for(handler), calls
+
+
+@pytest.fixture
+def source_id(test_db_url: str, schema_loaded: None) -> Iterator[int]:
+    """A committed source for the step to fetch, removed with everything it saved."""
+    with psycopg.connect(test_db_url) as conn:
+        row = conn.execute(
+            "INSERT INTO sources (name, kind, method, base_url) "
+            "VALUES (%s, 'job_board', 'api', 'https://x.test') RETURNING id",
+            (f"fetch-{uuid4().hex[:8]}",),
+        ).fetchone()
+    assert row is not None
+    created = row[0]
+    try:
+        yield created
+    finally:
+        with psycopg.connect(test_db_url) as conn:
+            company_ids = [
+                found[0]
+                for found in conn.execute(
+                    "SELECT DISTINCT company_id FROM jobs "
+                    "WHERE source_id = %s AND company_id IS NOT NULL",
+                    (created,),
+                )
+            ]
+            conn.execute("DELETE FROM jobs WHERE source_id = %s", (created,))
+            conn.execute("DELETE FROM source_runs WHERE source_id = %s", (created,))
+            conn.execute("DELETE FROM sources WHERE id = %s", (created,))
+            conn.execute("DELETE FROM companies WHERE id = ANY(%s)", (company_ids,))
+
+
+def run_fetch(test_db_url: str, source: int, client: httpx.Client) -> FetchOutcome | None:
+    """Fetch on a connection of its own, like a worker does."""
+    with psycopg.connect(test_db_url) as conn:
+        return fetch_arbeitnow(conn, client, source)
+
+
+def rows(test_db_url: str, sql: str, params: tuple = ()) -> list[tuple]:
+    """Read through a fresh connection, so only committed data is visible."""
+    with psycopg.connect(test_db_url) as conn:
+        return conn.execute(sql, params).fetchall()
+
+
+def run_row(test_db_url: str, run_id: int) -> tuple:
+    return rows(
+        test_db_url,
+        "SELECT finished_at IS NOT NULL, found, new, failed, error, error_type "
+        "FROM source_runs WHERE id = %s",
+        (run_id,),
+    )[0]
+
+
+def job_count(test_db_url: str, source: int) -> int:
+    return rows(test_db_url, "SELECT count(*) FROM jobs WHERE source_id = %s", (source,))[0][0]
+
+
+# ---- a normal fetch ------------------------------------------------------------------------
+
+
+def test_a_fetch_saves_the_postings_and_closes_the_run(test_db_url: str, source_id: int) -> None:
+    items = [item("a"), item("b"), item("c", company="Beta")]
+    client, calls = client_returning(items)
+
+    outcome = run_fetch(test_db_url, source_id, client)
+
+    assert outcome is not None
+    assert (outcome.found, outcome.new, outcome.failed, outcome.dropped) == (3, 3, 0, 0)
+    assert outcome.error is None
+    assert len(calls) == 1  # one request: only the first page
+    assert run_row(test_db_url, outcome.run_id) == (True, 3, 3, 0, None, None)
+    saved = rows(
+        test_db_url,
+        "SELECT url, source_run_id, status FROM jobs WHERE source_id = %s ORDER BY url",
+        (source_id,),
+    )
+    assert saved == [(i["url"], outcome.run_id, "new") for i in items]
+    companies = rows(
+        test_db_url,
+        "SELECT DISTINCT c.name FROM jobs j JOIN companies c ON c.id = j.company_id "
+        "WHERE j.source_id = %s ORDER BY c.name",
+        (source_id,),
+    )
+    assert companies == [("Acme",), ("Beta",)]
+
+
+def test_fetching_the_same_page_twice_adds_nothing_new(test_db_url: str, source_id: int) -> None:
+    client, _ = client_returning([item("a"), item("b")])
+
+    first = run_fetch(test_db_url, source_id, client)
+    second = run_fetch(test_db_url, source_id, client)
+
+    assert first is not None
+    assert second is not None
+    assert (first.found, first.new) == (2, 2)
+    assert (second.found, second.new) == (2, 0)
+    assert job_count(test_db_url, source_id) == 2
+    finished = rows(
+        test_db_url,
+        "SELECT count(*) FROM source_runs WHERE source_id = %s AND finished_at IS NOT NULL",
+        (source_id,),
+    )
+    assert finished == [(2,)]
+
+
+def test_postings_that_are_not_english_or_not_readable_are_handled(
+    test_db_url: str, source_id: int
+) -> None:
+    unreadable = item("bad")
+    del unreadable["description"]
+    items = [
+        item("en1"),
+        item("en2"),
+        item("de", title="Softwareentwickler (m/w/d)", text=GERMAN_TEXT),
+        unreadable,
+    ]
+    client, _ = client_returning(items)
+
+    outcome = run_fetch(test_db_url, source_id, client)
+
+    assert outcome is not None
+    # found counts everything the API returned, including the German one
+    assert (outcome.found, outcome.new, outcome.failed, outcome.dropped) == (4, 2, 1, 1)
+    assert run_row(test_db_url, outcome.run_id) == (True, 4, 2, 1, None, None)
+    saved = rows(
+        test_db_url,
+        "SELECT url, status FROM jobs WHERE source_id = %s ORDER BY url",
+        (source_id,),
+    )
+    assert saved == [
+        ("https://www.arbeitnow.com/jobs/bad", "extraction_failed"),
+        ("https://www.arbeitnow.com/jobs/en1", "new"),
+        ("https://www.arbeitnow.com/jobs/en2", "new"),
+    ]  # the German posting is not saved at all
+    reason = rows(test_db_url, "SELECT last_error FROM jobs WHERE url = %s", (unreadable["url"],))[
+        0
+    ][0]
+    assert "description" in reason
+
+
+def test_a_posting_the_database_cannot_store_loses_only_that_posting(
+    test_db_url: str, source_id: int
+) -> None:
+    # Postgres text cannot hold a NUL character
+    items = [item("good"), item("nul", text=ENGLISH_TEXT + "\x00")]
+    client, _ = client_returning(items)
+
+    outcome = run_fetch(test_db_url, source_id, client)
+
+    assert outcome is not None
+    assert (outcome.found, outcome.new, outcome.failed) == (2, 1, 1)
+    assert outcome.error is None
+    assert run_row(test_db_url, outcome.run_id) == (True, 2, 1, 1, None, None)
+    assert job_count(test_db_url, source_id) == 1
+
+
+# ---- a failed fetch ------------------------------------------------------------------------
+
+
+def timeout(request: httpx.Request) -> httpx.Response:
+    raise httpx.ReadTimeout("too slow", request=request)
+
+
+def no_network(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("name resolution failed", request=request)
+
+
+@pytest.mark.parametrize(
+    ("handler", "error_type", "reason"),
+    [
+        (lambda request: httpx.Response(503), "http_error", "HTTP 503"),
+        (lambda request: httpx.Response(403), "blocked", "HTTP 403"),
+        (lambda request: httpx.Response(429), "blocked", "HTTP 429"),
+        (timeout, "timeout", "timeout after 20s"),
+        (no_network, "network", "ConnectError"),
+        (lambda request: httpx.Response(200, text="<html>down</html>"), "bad_response", "JSON"),
+        (lambda request: httpx.Response(200, json={}), "bad_response", "no 'data' list"),
+    ],
+    ids=["503", "403", "429", "timeout", "network", "not json", "no data list"],
+)
+def test_a_failed_fetch_closes_the_run_with_the_type_and_the_reason(
+    test_db_url: str, source_id: int, handler: Handler, error_type: str, reason: str
+) -> None:
+    outcome = run_fetch(test_db_url, source_id, client_for(handler))
+
+    assert outcome is not None
+    assert isinstance(outcome.error, FetchError)
+    assert outcome.error.error_type == error_type
+    assert (outcome.found, outcome.new, outcome.failed) == (0, 0, 0)
+    finished, found, new, failed, error, saved_type = run_row(test_db_url, outcome.run_id)
+    assert (finished, found, new, failed, saved_type) == (True, 0, 0, 0, error_type)
+    assert error is not None
+    assert reason in error
+    assert job_count(test_db_url, source_id) == 0
+
+
+def test_an_unexpected_error_is_logged_on_the_run_and_raised(
+    test_db_url: str, source_id: int
+) -> None:
+    def broken(request: httpx.Request) -> httpx.Response:
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        run_fetch(test_db_url, source_id, client_for(broken))
+
+    [(run_id,)] = rows(test_db_url, "SELECT id FROM source_runs WHERE source_id = %s", (source_id,))
+    assert run_row(test_db_url, run_id) == (True, 0, 0, 0, "RuntimeError: boom", "other")
+
+
+def test_an_error_while_saving_rolls_back_every_posting_and_is_logged(
+    test_db_url: str, source_id: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_save = fetch.save_posting
+    calls: list[int] = []
+
+    def second_save_breaks(*args: Any, **kwargs: Any) -> bool:
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("database broke")
+        return real_save(*args, **kwargs)
+
+    monkeypatch.setattr(fetch, "save_posting", second_save_breaks)
+    client, _ = client_returning([item("a"), item("b"), item("c")])
+
+    with pytest.raises(RuntimeError, match="database broke"):
+        run_fetch(test_db_url, source_id, client)
+
+    assert job_count(test_db_url, source_id) == 0  # the first posting was rolled back too
+    [(run_id,)] = rows(test_db_url, "SELECT id FROM source_runs WHERE source_id = %s", (source_id,))
+    assert run_row(test_db_url, run_id) == (
+        True,
+        0,
+        0,
+        0,
+        "RuntimeError: database broke",
+        "other",
+    )
+
+
+# ---- a source that is already running ------------------------------------------------------
+
+
+def test_a_source_that_is_already_running_is_skipped_without_a_request(
+    test_db_url: str, source_id: int
+) -> None:
+    with psycopg.connect(test_db_url) as conn:
+        conn.execute("INSERT INTO source_runs (source_id) VALUES (%s)", (source_id,))
+    client, calls = client_returning([item("a")])
+
+    outcome = run_fetch(test_db_url, source_id, client)
+
+    assert outcome is None
+    assert calls == []
+    runs = rows(test_db_url, "SELECT count(*) FROM source_runs WHERE source_id = %s", (source_id,))
+    assert runs == [(1,)]
+
+
+def test_a_second_worker_skips_a_source_while_the_first_is_still_fetching(
+    test_db_url: str, source_id: int
+) -> None:
+    entered = Event()  # the first worker has claimed the source and is waiting on the network
+    release = Event()
+    second_requests: list[httpx.Request] = []
+
+    def slow_first(request: httpx.Request) -> httpx.Response:
+        entered.set()
+        assert release.wait(timeout=10)
+        return httpx.Response(200, json={"data": [item("a")]})
+
+    def second(request: httpx.Request) -> httpx.Response:
+        second_requests.append(request)
+        return httpx.Response(200, json={"data": [item("b")]})
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first_future = pool.submit(run_fetch, test_db_url, source_id, client_for(slow_first))
+        try:
+            assert entered.wait(timeout=10)
+            second_outcome = run_fetch(test_db_url, source_id, client_for(second))
+        finally:
+            release.set()  # let the first worker finish, whatever happened above
+        first_outcome = first_future.result(timeout=10)
+
+    assert second_outcome is None
+    assert second_requests == []
+    assert first_outcome is not None
+    assert first_outcome.new == 1
+    assert job_count(test_db_url, source_id) == 1
