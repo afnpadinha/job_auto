@@ -1,6 +1,6 @@
 # Job Scout: database reference
 
-Postgres 16 with the `pg_trgm` extension. 23 tables, 2 views, 19 enums. The source of truth is `db/schema.sql`; this file explains it.
+Postgres 16 with the `pg_trgm` extension. 23 tables, 3 views, 20 enums. The source of truth is `db/schema.sql`; this file explains it.
 
 ## The idea in one paragraph
 
@@ -288,6 +288,7 @@ Fixed lists. Postgres rejects any value not listed. Add a value with `ALTER TYPE
 | `rule_kind` | filter, guidance | learned_rules |
 | `rule_status` | proposed, active, disabled | learned_rules |
 | `prompt_status` | draft, active, retired | prompts |
+| `run_error_type` | http_error, blocked, timeout, network, bad_response, other | source_runs |
 
 ---
 
@@ -442,11 +443,16 @@ The logbook: one row each time a source is checked.
 | source_id | bigint | NN, FK → sources | |
 | started_at, finished_at | timestamptz | | |
 | found, new, failed | integer | NN, default 0 | counts for the run |
-| error | text | | why it failed, if it did |
+| error | text | set together with `error_type` | the readable reason the whole run failed, e.g. "HTTP 503 from arbeitnow" |
+| error_type | run_error_type | set together with `error` | the category of the failure, for counting errors per source |
+
+`blocked` means 403 or 429: the site refuses the scout. Counting `error_type` per source over a month shows which sources keep failing and why, for example a site that has been down for weeks and should be replaced.
 
 Unique `(id, source_id)` lets jobs and leads check that their run and source agree.
 
-**Used for:** scheduling (last run vs `fetch_every`), health ("3 failed runs in a row") and tracing which run found a job.
+A source can have only **one unfinished run** (`finished_at` empty) at a time: a unique index on `source_id` where `finished_at IS NULL`. The open row is the lock. A worker claims a source by inserting its run row before fetching, and the database rejects a second worker's insert, so two workers can never fetch the same source at once. The row stays open until `finish_run` closes it.
+
+**Used for:** scheduling (last run vs `fetch_every`), health ("3 failed runs in a row") and tracing which run found a job. The view `source_health` computes both; see `view.md`.
 
 ### `jobs`
 One row per posting found.
@@ -463,7 +469,7 @@ One row per posting found.
 | work_mode | work_mode | | |
 | employment_type | employment_type | | |
 | hours_min, hours_max | smallint | 1-80, min ≤ max | weekly hours range; null if not stated |
-| description | text | trigram index | |
+| description | text | trigram index | plain text with line breaks; any HTML is converted before saving, and the original stays in `raw` |
 | description_hash | text | indexed with company_id | hash of the cleaned description |
 | duplicate_of | bigint | FK → jobs, ≠ id | null = original; else the first job seen |
 | raw | jsonb | | original payload or `{"html": ...}`, saved before parsing |
@@ -478,7 +484,7 @@ One row per posting found.
 
 **Duplicate detection** (the same posting on two boards):
 1. Only compare jobs of the same company.
-2. Same `description_hash` (lowercased, HTML, punctuation and extra spaces removed) → duplicate.
+2. Same `description_hash` (lowercased, punctuation and extra spaces removed; the description is already plain text) → duplicate.
 3. Otherwise, `similarity(description)` from `pg_trgm` above a threshold **and** a matching title → duplicate. The title check stops jobs that only share company boilerplate from merging. In testing, a board adding one "Apply via..." line dropped similarity to 0.82, so start the threshold around 0.8 and tune it.
 
 A duplicate keeps its row, points to the original through `duplicate_of`, and is hidden from review. Decisions and applications go on the original.

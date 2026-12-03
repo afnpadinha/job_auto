@@ -1,0 +1,101 @@
+"""Save parsed postings, and the ones that could not be parsed, into the database.
+
+Duplicates are stopped by the database (unique company name, unique job URL), not by
+a separate check, so two workers can never both insert the same row. None of these
+functions commit. The caller owns the transaction.
+"""
+
+from typing import Any
+
+import psycopg
+from psycopg.types.json import Jsonb
+
+from job_scout.sources.models import JobPosting, ParseFailure
+
+
+def find_or_create_company(conn: psycopg.Connection, name: str) -> int:
+    """Return the id of the company with this name, creating it if needed.
+
+    Names are matched ignoring case, so "Acme" and "ACME" are the same company.
+    """
+    row = conn.execute(
+        """
+        INSERT INTO companies (name) VALUES (%s)
+        ON CONFLICT (lower(name)) DO NOTHING
+        RETURNING id
+        """,
+        (name,),
+    ).fetchone()
+    if row is None:  # it already existed; the insert did nothing and returned no row
+        row = conn.execute(
+            "SELECT id FROM companies WHERE lower(name) = lower(%s)", (name,)
+        ).fetchone()
+    assert row is not None  # the company either was inserted or already existed
+    return row[0]
+
+
+def save_posting(
+    conn: psycopg.Connection, posting: JobPosting, source_id: int, run_id: int
+) -> bool:
+    """Save a posting as a new job, unless a job with the same URL already exists.
+
+    Returns:
+        True if a new job was saved, False if the URL was already known.
+    """
+    company_id = find_or_create_company(conn, posting.company_name)
+    row = conn.execute(
+        """
+        INSERT INTO jobs (company_id, source_id, source_run_id, url, title, location,
+                          work_mode, employment_type, description, raw, posted_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (url) DO NOTHING
+        RETURNING id
+        """,
+        (
+            company_id,
+            source_id,
+            run_id,
+            posting.url,
+            posting.title,
+            posting.location,
+            posting.work_mode,
+            posting.employment_type,
+            posting.description,
+            Jsonb(posting.raw),
+            posting.posted_at,
+        ),
+    ).fetchone()
+    return row is not None
+
+
+def save_failure(
+    conn: psycopg.Connection, failure: ParseFailure, source_id: int, run_id: int
+) -> bool:
+    """Save a posting that could not be read, marked `extraction_failed` with its reason.
+
+    The original data is kept in `raw`, so it can be retried later.
+
+    Returns:
+        True if saved, False if a job with the same URL already exists.
+    """
+    raw: Any = failure.raw
+    url = raw.get("url") if isinstance(raw, dict) else None
+    title = raw.get("title") if isinstance(raw, dict) else None
+    row = conn.execute(
+        """
+        INSERT INTO jobs (source_id, source_run_id, url, title, raw, status,
+                          extraction_attempts, last_error)
+        VALUES (%s, %s, %s, %s, %s, 'extraction_failed', 1, %s)
+        ON CONFLICT (url) DO NOTHING
+        RETURNING id
+        """,
+        (
+            source_id,
+            run_id,
+            url if isinstance(url, str) else None,
+            title if isinstance(title, str) else None,
+            Jsonb(raw),
+            failure.reason,
+        ),
+    ).fetchone()
+    return row is not None

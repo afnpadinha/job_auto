@@ -6,7 +6,7 @@ A personal agent that finds tech jobs and newly funded startups, classifies them
 
 | File | What it holds |
 |---|---|
-| `docs/on_going.md` | current state: what's done, what's next, open decisions. **Read it first, update it after every step** |
+| `docs/on_going.md` | current step, what's next, open decisions. **Read it first, update it after every step** |
 | `docs/pipeline.md` | how jobs and leads flow through the system, step by step |
 | `docs/database.md` | every table, column and relationship |
 | `docs/view.md` | database views: implemented and proposed |
@@ -26,7 +26,7 @@ Still open (see `docs/on_going.md`): the LLM provider and model, and the review 
 
 ```
 db/schema.sql            database schema, loaded by Docker on first start
-docs/                    design docs + on_going.md
+docs/                    design docs, on_going.md, regist.md
 sources.yaml             starting list of sources, synced into the sources table
 src/job_scout/
   db/                    connection and query helpers
@@ -49,7 +49,7 @@ Afonso supervises and wants to **understand and own** every line. So:
 4. **Explain after:** what each file does, why it's built that way, and how to try it.
 5. **Stop and wait for review.** Don't start the next step on your own.
 6. **Commit only with the `commit` skill,** and only after Afonso approves.
-7. **Update `docs/on_going.md`.**
+7. **Update `docs/on_going.md`,** and when we move on from a finished step, move it to `docs/regist.md` (Afonso's record of what's done; write to it, but **don't read it**, it's not context) and remove it from `on_going.md`.
 
 When something is ambiguous or a design decision isn't in the docs, ask. Don't guess and don't silently change the design.
 
@@ -62,7 +62,7 @@ When something is ambiguous or a design decision isn't in the docs, ask. Don't g
 - **No real LLM or network calls in tests.** Use fixtures and fakes.
 - **Respect sources:** no LinkedIn scraping (alert emails only), link back to Arbeitnow, keep Remotive to a few fetches a day, and stay inside each source's terms.
 - **The iCloud mail connection only opens the `Job Alerts` folder.**
-- **Never delete data** in pipeline code. Rejected and duplicate jobs are kept.
+- **Never delete data** in pipeline code. Rejected and duplicate jobs are kept. The one exception: postings not written mostly in English are dropped before they are saved (see the language gate in `docs/pipeline.md`).
 
 ## Commands
 

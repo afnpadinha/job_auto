@@ -4,7 +4,7 @@ services:
     restart: unless-stopped
     env_file: .env
     ports:
-      - "127.0.0.1:5432:5432"   # only reachable from your own machine
+      - "127.0.0.1:55432:5432"   # only reachable from your own machine
     volumes:
       - pgdata:/var/lib/postgresql/data
       # Runs once, on first start with an empty volume:

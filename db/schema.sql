@@ -32,6 +32,8 @@ CREATE TYPE size_band          AS ENUM ('1_10', '11_50', '51_200', '201_1000', '
 CREATE TYPE rule_kind          AS ENUM ('filter', 'guidance');
 CREATE TYPE rule_status        AS ENUM ('proposed', 'active', 'disabled');
 CREATE TYPE prompt_status      AS ENUM ('draft', 'active', 'retired');
+-- Why a whole source run failed. 'blocked' = 403/429, the site refuses the scout.
+CREATE TYPE run_error_type     AS ENUM ('http_error', 'blocked', 'timeout', 'network', 'bad_response', 'other');
 
 
 -- ---------------------------------------------------------------------
@@ -188,10 +190,16 @@ CREATE TABLE source_runs (
   found       integer NOT NULL DEFAULT 0,
   new         integer NOT NULL DEFAULT 0,
   failed      integer NOT NULL DEFAULT 0,
-  error       text,
+  error       text,             -- the readable reason, e.g. "HTTP 503 from arbeitnow"
+  error_type  run_error_type,   -- the category, for counting errors per source
+  CHECK ((error IS NULL) = (error_type IS NULL)),
   UNIQUE (id, source_id)   -- target for jobs/leads, so their run and source can't disagree
 );
 CREATE INDEX source_runs_source_idx ON source_runs (source_id, started_at DESC);
+-- One unfinished run per source. The row is the lock: a second worker that tries to
+-- start the same source is rejected by the database, so there is no gap between
+-- "check if running" and "start running" for two workers to slip into.
+CREATE UNIQUE INDEX source_runs_one_open_uq ON source_runs (source_id) WHERE finished_at IS NULL;
 
 -- One row per posting found.
 CREATE TABLE jobs (
@@ -389,6 +397,30 @@ FROM learned_rules r
 LEFT JOIN classifications c ON c.rejected_by_rule_id = r.id
 LEFT JOIN decisions d ON d.job_id = c.job_id OR d.lead_id = c.lead_id
 GROUP BY r.id;
+
+-- State of every source, and whether it is time to fetch it again. Read by the scheduler.
+-- A run succeeded if it finished without an error, and failed if it has an error.
+-- Paste sources are never due: pasted jobs are processed when you paste them.
+CREATE VIEW source_health AS
+SELECT s.id AS source_id, s.name, s.method, s.active,
+       r.last_run_at,
+       r.last_success_at,
+       r.consecutive_failures,
+       s.active AND s.method <> 'paste'
+         AND (r.last_run_at IS NULL OR now() - r.last_run_at >= s.fetch_every) AS is_due
+FROM sources s
+CROSS JOIN LATERAL (
+  SELECT x.last_run_at,
+         x.last_success_at,
+         (SELECT count(*) FROM source_runs f
+           WHERE f.source_id = s.id
+             AND f.error IS NOT NULL
+             AND f.started_at > coalesce(x.last_success_at, '-infinity')) AS consecutive_failures
+  FROM (SELECT max(started_at) AS last_run_at,
+               max(started_at) FILTER (WHERE error IS NULL AND finished_at IS NOT NULL)
+                 AS last_success_at
+        FROM source_runs WHERE source_id = s.id) x
+) r;
 
 
 -- ---------------------------------------------------------------------

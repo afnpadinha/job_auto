@@ -1,0 +1,35 @@
+# Starting list of sources, synced into the `sources` table by job_scout.sources.sync.
+# Careers-page (ats) sources are not listed here: they are created automatically per company.
+sources:
+  - name: arbeitnow
+    kind: job_board
+    method: api
+    base_url: https://www.arbeitnow.com/api/job-board-api
+    fetch_every: 6 hours
+
+  - name: himalayas
+    kind: job_board
+    method: api
+    base_url: https://himalayas.app/jobs/api
+    fetch_every: 6 hours
+
+  # Job alert emails from the iCloud "Job Alerts" folder. base_url is the IMAP host.
+  - name: linkedin
+    kind: job_board
+    method: email
+    base_url: imap.mail.me.com
+    fetch_every: 1 hour
+
+  # URL taken from docs/pipeline.md and NOT yet confirmed: the site blocked an automated check.
+  - name: eu_startups
+    kind: news
+    method: rss
+    base_url: https://www.eu-startups.com/category/fundin/feed/
+    fetch_every: 6 hours
+
+  # Jobs you paste in by hand are processed as soon as you paste them, never on a schedule.
+  # base_url is a placeholder, and the default fetch_every is ignored for paste sources.
+  - name: manual
+    kind: manual
+    method: paste
+    base_url: local://manual

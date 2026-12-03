@@ -78,23 +78,25 @@ The agent connects to `imap.mail.me.com:993` and only ever opens that one folder
 | Who | code |
 | When | every 15 minutes |
 | Reads | `source_health WHERE is_due` |
-| Writes | one `source_runs` row per due source |
+| Writes | one `source_runs` row per due source, committed straight away before fetching |
+| One at a time | the open run row is the lock: the database allows one unfinished run per source, so if two workers pick the same source, one gets the run and the other skips it |
 
 ### 1. Fetch
 | | |
 |---|---|
 | Who | code |
-| api | GET with your filters, paging through results |
+| api | GET the newest page: one request, a 20-second timeout, a User-Agent, redirects followed. Arbeitnow: only the first page (300 postings) per run, more pages only if jobs turn out to be missed |
 | email | open `Job Alerts`, read new emails, move them to `Processed` |
 | ats | GET the company's job feed |
+| Language gate | right after parsing: only **English** postings are kept. A posting with less than half of its title + description in English (German, French, Dutch...) is dropped before it is saved, and never enters the pipeline. It still counts in `found`, not in `new`. Detected by a local detector (no LLM) that splits the text by language. It leans towards keeping: a text whose language can't be detected is kept. This is the one case where a posting is not kept; the classifier's "requires German" filter rule is separate |
 | Writes | `source_runs` counts: found, new, failed, error |
-| On failure | the run records the error. Three failed runs in a row show a warning on the review page (`source_health`) |
+| On failure | the run records the reason in `error` and its category in `error_type` (timeout, network, blocked, http_error, bad_response, other). Three failed runs in a row show a warning on the review page (`source_health`) |
 
 ### 2. Extract
 | | |
 |---|---|
 | Who | code first, LLM as fallback |
-| api / ats | fields map straight onto the job |
+| api / ats | fields map straight onto the job. The description is converted from HTML to **plain text** (line breaks, list items and punctuation kept); the original HTML stays in `raw` |
 | email | title, company, location and link come from the email. The full description is fetched from the company's ATS or careers page. If none is found, the email snippet is used and the job is marked partial |
 | Messy text | hours, work mode and contract type are read by the LLM |
 | Writes | `jobs`, with `raw` always saved |
@@ -176,9 +178,10 @@ For a job you found yourself. It gets the same treatment as everything else.
 | 1. Paste | you | a link or the job text, in a box on the review page |
 | 2. Read | code / LLM | **link:** fetched and extracted like an ATS or careers page (LinkedIn links can't be fetched, so paste the text). **Text:** the LLM extracts title, company, location, hours and description. Saved under the `manual` source, with no `source_run` |
 | 3. Same steps | code / LLM | Dedupe → Enrich company → Extract skills → Classify (steps 3-6 of the jobs flow) |
-| 4. Review | you | **always shown, whatever the score**, with the full card right away |
+| 4. Review | you | **always shown, whatever the score**, with the full card right away and **yes pre-selected**: pasting a job usually means you want it. Confirm with one tap, or switch to no and give a reason |
 
 **Differences from scouted jobs**
+- **Processed on paste:** it runs through the steps as soon as you paste it, never on a schedule, so the `manual` source is skipped by the trigger (step 0).
 - **Already in the database:** dedupe finds it and shows the existing job, with your decision if you made one.
 - **No link:** `url` stays empty, and dedupe relies on the description hash and text similarity.
 - **Stronger learning signal:** a pasted job you say yes to that the classifier scored low is a clear miss. It counts as a false negative for the active prompt and goes to the learner as evidence.
@@ -229,4 +232,4 @@ Health checks: `prompt_performance` (agreement, false positives, false negatives
 ## Schema changes this pipeline still needs
 
 - add `company_id` to `sources` (nullable), so a careers page source stays linked to its company
-- write the proposed views in `view.md`, starting with `review_queue`, `job_skill_match` and `source_health`
+- write the proposed views in `view.md`, starting with `review_queue` and `job_skill_match` (`source_health` is done)
