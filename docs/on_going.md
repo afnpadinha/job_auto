@@ -4,22 +4,21 @@ The current step, what's next and what's still open. Updated after every step. W
 
 ## Current step
 
-- One run per source at a time (branch `1`, not yet committed). Schema: unique index `source_runs_one_open_uq` on `source_runs (source_id) WHERE finished_at IS NULL`, so a source has at most one unfinished run (`schema.sql`, `database.md`, `pipeline.md` updated). `start_run()` now returns `int | None`: None means the source is already running and the caller must skip it. It still does not commit; the caller commits right after, so others see the claim. Tests: 3 more in `test_trigger.py` and `test_trigger_concurrency.py` (two threads with their own connections and a barrier, 10 rounds, exactly one winner each; checked that it fails with 2 winners when the index is removed). Passed on a scratch Postgres 16, not yet on Docker. **Known gap:** a crash leaves an unfinished run that blocks its source, so the next step is closing runs left open too long
+- Close abandoned runs (branch `2`, not yet committed). `close_abandoned_runs(conn, max_age=MAX_RUN_AGE)` in `pipeline/trigger.py`: closes every run still open after `max_age` (12 minutes, one constant `MAX_RUN_AGE`, under the 15 minute worker cycle) with `finished_at` now, `error` "abandoned: run was still open after 12 minutes" and `error_type` `other` (no schema change), and returns how many it closed. A closed run counts as a failure in `source_health`, and its source can be started again. Tests: 6 in `test_trigger.py` and 1 in `test_trigger_concurrency.py` (two workers closing the same stale runs close each exactly once). Passed on a scratch Postgres 16, not yet on Docker; checked that two deliberate bugs in the SQL make tests fail. Not called from anywhere yet: the worker loop will call it before picking due sources. Decided: the error type stays `other`, no dedicated `abandoned` type
 - Decided: fetch only the first page per run for now (the API says it updates hourly and asks not to abuse it), add paging later if jobs are missed
 - Decided: the fetch step commits in pieces, not once at the end: (1) claim the source with `start_run` and commit, (2) save the postings in one transaction, (3) close the run with `finish_run` and commit, also when the fetch failed, so the log row is never lost
 
 ## Next
 
-1. Close abandoned runs: a function that closes a run left open for more than an hour (a crash) as failed, error "abandoned", before a new one starts. Needs an `error_type`: probably `other`
-2. Piece 3b of the Arbeitnow fetch step: the step that joins `start_run`, `fetch_page`, `parse_arbeitnow`, the language gate, the save functions and `finish_run`. Rules for it:
+1. Piece 3b of the Arbeitnow fetch step: the step that joins `start_run`, `fetch_page`, `parse_arbeitnow`, the language gate, the save functions and `finish_run`. Rules for it:
    - `source_runs.failed` = postings in that run that could not be read. `source_runs.error` = the whole run failed, with its `error_type`.
    - always log **why**: `error` gets the specific reason, never just "failed". A posting that can't be read gets its reason in `jobs.last_error`
    - postings dropped by the language gate count in `found`, not in `new`
    - a link back to Arbeitnow wherever its jobs are shown (their terms)
-3. The 15-minute worker loop, once there is a parser to run
-4. Skip sources that have no parser module (warning), once the first parser exists
-5. A view such as `source_errors` to count errors per source and type per month
-6. When we reach the email source: most alert emails only have a link, so `JobPosting.description` must become optional (job marked partial) and a step must fetch the text from the company page
+2. The 15-minute worker loop, once there is a parser to run
+3. Skip sources that have no parser module (warning), once the first parser exists
+4. A view such as `source_errors` to count errors per source and type per month
+5. When we reach the email source: most alert emails only have a link, so `JobPosting.description` must become optional (job marked partial) and a step must fetch the text from the company page
 
 ## Open decisions
 
