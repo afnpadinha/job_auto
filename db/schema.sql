@@ -213,7 +213,8 @@ CREATE TABLE jobs (
   company_id          bigint REFERENCES companies(id),
   source_id           bigint NOT NULL REFERENCES sources(id),
   source_run_id       bigint,                       -- null if added by hand
-  url                 text UNIQUE,                  -- dedupe key; null only for pasted text without a link
+  url                 text UNIQUE,                  -- the company's own page when we found it, else the board's page; null only for pasted text without a link
+  source_urls         jsonb NOT NULL DEFAULT '{}',  -- where each source found it: {"arbeitnow": "https://..."}, keys are sources.name
   title               text,
   location            text,
   work_mode           work_mode,
@@ -231,6 +232,9 @@ CREATE TABLE jobs (
   last_error          text,
   CHECK (hours_min IS NULL OR hours_max IS NULL OR hours_min <= hours_max),
   CHECK (duplicate_of IS NULL OR duplicate_of <> id),
+  -- A JSON object of source name -> link, with text values only.
+  CHECK (jsonb_typeof(source_urls) = 'object'
+         AND NOT jsonb_path_exists(source_urls, 'strict $.* ? (@.type() != "string")')),
   -- Minimum to count as a job. Anything less must be marked extraction_failed.
   CHECK (status = 'extraction_failed'
          OR (company_id IS NOT NULL AND title IS NOT NULL AND description IS NOT NULL)),

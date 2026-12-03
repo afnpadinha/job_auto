@@ -96,6 +96,7 @@ erDiagram
     int source_id FK
     int source_run_id FK
     text url UK
+    jsonb source_urls
     text title
     text location
     work_mode work_mode
@@ -463,7 +464,8 @@ One row per posting found.
 | company_id | bigint | FK → companies | |
 | source_id | bigint | NN, FK → sources | where it was found |
 | source_run_id | bigint | | which run found it; null if added by hand |
-| url | text | UQ | dedupe key; null only for pasted text without a link |
+| url | text | UQ | the job's canonical link: the **company's own page** whenever we could find it, else the page on the board; null only for pasted text without a link. Unique, so a job found on the company's page exists once |
+| source_urls | jsonb | NN, default `{}`, object of text values | the link to this job on each source that found it, keyed by `sources.name`: `{"arbeitnow": "https://...", "himalayas": "https://..."}`. Remembers what we have already seen when `url` is the company's page, and feeds "also on" |
 | title | text | | |
 | location | text | | |
 | work_mode | work_mode | | |
@@ -482,10 +484,15 @@ One row per posting found.
 - **Check:** unless `status = extraction_failed`, the job must have `company_id`, `title` and `description`.
 - **FK** `(source_run_id, source_id)` → `source_runs(id, source_id)`: a job can't claim a run from a different source.
 
+**One entry per job.** The goal is one row per job. Whenever we can reach the company's own page for a posting, that page becomes `url`, and the unique index stops a second row for the same job, whichever board it came from. Duplicate detection below is the fallback for postings we cannot trace to the company's page (the company only posts on the board, or its site is out of reach).
+
 **Duplicate detection** (the same posting on two boards):
-1. Only compare jobs of the same company.
-2. Same `description_hash` (lowercased, punctuation and extra spaces removed; the description is already plain text) → duplicate.
-3. Otherwise, `similarity(description)` from `pg_trgm` above a threshold **and** a matching title → duplicate. The title check stops jobs that only share company boilerplate from merging. In testing, a board adding one "Apply via..." line dropped similarity to 0.82, so start the threshold around 0.8 and tune it.
+1. Only compare jobs of the same company, and only against originals that were already deduped.
+2. A location that is known on both jobs and is not the same place (one must start with the other, word for word: "Berlin" and "Berlin, Germany" match, "York" and "New York" do not) → not a duplicate. A missing location never contradicts.
+3. Same `description_hash` (lowercased, punctuation and extra spaces removed; the description is already plain text) → duplicate, whatever the date.
+4. Otherwise, `similarity(description)` from `pg_trgm` at least 0.8 **and** the same title (case, punctuation and tags such as "(m/f/d)" ignored; "Senior Python Developer" is not "Python Developer") **and** posted within 14 days of each other (`posted_at`, or `fetched_at` when the source gives no date) → duplicate. The title check stops jobs that only share company boilerplate from merging, and the location and date checks stop one template used for several real openings from merging. In testing, a board adding one "Apply via..." line dropped similarity to 0.82, so the threshold starts around 0.8 and is tuned with real data.
+5. When several originals match, the most similar wins, then the lowest id.
+6. Anything undecided stays an original.
 
 A duplicate keeps its row, points to the original through `duplicate_of`, and is hidden from review. Decisions and applications go on the original.
 

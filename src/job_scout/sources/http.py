@@ -1,14 +1,11 @@
-"""Shared HTTP call for API sources: one GET, with every failure typed as a `FetchError`."""
+"""The HTTP call for API sources: one GET, with every failure typed as a `FetchError`."""
 
 from typing import Any
 
 import httpx
 
-from job_scout.sources.errors import FetchError
-
-# Says who we are, without personal details, so a site can tell us apart from other bots.
-USER_AGENT = "job-scout/0.1 (personal job search tool)"
-TIMEOUT_SECONDS = 20.0
+from job_scout.http import HttpError, request_json
+from job_scout.sources.errors import FetchError, RunErrorType
 
 
 def get_json(client: httpx.Client, url: str, params: dict[str, Any] | None = None) -> Any:
@@ -28,27 +25,14 @@ def get_json(client: httpx.Client, url: str, params: dict[str, Any] | None = Non
             http_error (any other 4xx or 5xx), bad_response or other.
     """
     try:
-        response = client.get(
-            url,
-            params=params,
-            headers={"User-Agent": USER_AGENT},
-            timeout=TIMEOUT_SECONDS,
-            follow_redirects=True,
-        )
-    except httpx.TimeoutException as error:
-        # TimeoutException is a kind of TransportError, so it has to be caught first.
-        raise FetchError("timeout", f"timeout after {TIMEOUT_SECONDS:g}s fetching {url}") from error
-    except httpx.TransportError as error:
-        raise FetchError("network", f"{type(error).__name__} fetching {url}: {error}") from error
-    except httpx.HTTPError as error:
-        raise FetchError("other", f"{type(error).__name__} fetching {url}: {error}") from error
+        return request_json(client, "GET", url, params=params)
+    except HttpError as error:
+        raise FetchError(_run_error_type(error), error.reason) from error
 
-    host = response.url.host
-    if response.status_code in (403, 429):
-        raise FetchError("blocked", f"HTTP {response.status_code} from {host}")
-    if response.status_code >= 400:
-        raise FetchError("http_error", f"HTTP {response.status_code} from {host}")
-    try:
-        return response.json()
-    except ValueError as error:
-        raise FetchError("bad_response", f"response from {host} is not valid JSON") from error
+
+def _run_error_type(error: HttpError) -> RunErrorType:
+    """Map a failed call to the category stored in `source_runs.error_type`."""
+    if error.kind == "status":
+        # A site that refuses us or tells us to slow down is blocking us.
+        return "blocked" if error.status in (403, 429) else "http_error"
+    return error.kind
