@@ -12,6 +12,18 @@ from psycopg.types.json import Jsonb
 
 from job_scout.sources.models import JobPosting, ParseFailure
 
+# {source name: link} for the source that found the job, or {} when there is no link. The
+# name is read in SQL, so saving a job needs no extra query. Takes the link, the source id
+# and the link again, in that order.
+_SOURCE_URLS_SQL = """coalesce(
+    (SELECT jsonb_build_object(name, %s::text) FROM sources WHERE id = %s AND %s::text IS NOT NULL),
+    '{}'::jsonb)"""
+
+
+def _source_urls_params(url: str | None, source_id: int) -> tuple[str | None, int, str | None]:
+    """The three values `_SOURCE_URLS_SQL` needs."""
+    return url, source_id, url
+
 
 def find_or_create_company(conn: psycopg.Connection, name: str) -> int:
     """Return the id of the company with this name, creating it if needed.
@@ -46,8 +58,10 @@ def save_posting(
     row = conn.execute(
         """
         INSERT INTO jobs (company_id, source_id, source_run_id, url, title, location,
-                          work_mode, employment_type, description, raw, posted_at)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                          work_mode, employment_type, description, raw, posted_at, source_urls)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, """
+        + _SOURCE_URLS_SQL
+        + """)
         ON CONFLICT (url) DO NOTHING
         RETURNING id
         """,
@@ -63,6 +77,7 @@ def save_posting(
             posting.description,
             Jsonb(posting.raw),
             posting.posted_at,
+            *_source_urls_params(posting.url, source_id),
         ),
     ).fetchone()
     return row is not None
@@ -80,22 +95,26 @@ def save_failure(
     """
     raw: Any = failure.raw
     url = raw.get("url") if isinstance(raw, dict) else None
+    link = url if isinstance(url, str) else None
     title = raw.get("title") if isinstance(raw, dict) else None
     row = conn.execute(
         """
         INSERT INTO jobs (source_id, source_run_id, url, title, raw, status,
-                          extraction_attempts, last_error)
-        VALUES (%s, %s, %s, %s, %s, 'extraction_failed', 1, %s)
+                          extraction_attempts, last_error, source_urls)
+        VALUES (%s, %s, %s, %s, %s, 'extraction_failed', 1, %s, """
+        + _SOURCE_URLS_SQL
+        + """)
         ON CONFLICT (url) DO NOTHING
         RETURNING id
         """,
         (
             source_id,
             run_id,
-            url if isinstance(url, str) else None,
+            link,
             title if isinstance(title, str) else None,
             Jsonb(raw),
             failure.reason,
+            *_source_urls_params(link, source_id),
         ),
     ).fetchone()
     return row is not None

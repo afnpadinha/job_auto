@@ -1,17 +1,19 @@
 from datetime import UTC, datetime
 
 import psycopg
+import pytest
 
 from job_scout.pipeline.save import find_or_create_company, save_failure, save_posting
 from job_scout.pipeline.trigger import start_run
 from job_scout.sources.models import JobPosting, ParseFailure
 
 
-def add_source(db: psycopg.Connection) -> tuple[int, int]:
+def add_source(db: psycopg.Connection, name: str = "demo") -> tuple[int, int]:
     """Create a source and a run for it; return (source_id, run_id)."""
     row = db.execute(
         "INSERT INTO sources (name, kind, method, base_url) "
-        "VALUES ('demo', 'job_board', 'api', 'https://x.test') RETURNING id"
+        "VALUES (%s, 'job_board', 'api', 'https://x.test') RETURNING id",
+        (name,),
     ).fetchone()
     assert row is not None
     run_id = start_run(db, row[0])
@@ -154,3 +156,61 @@ def test_save_failure_accepts_a_raw_item_that_is_not_an_object(db: psycopg.Conne
 
     row = db.execute("SELECT url, title, raw, status FROM jobs").fetchone()
     assert row == (None, None, "oops", "extraction_failed")
+
+
+def source_urls(db: psycopg.Connection) -> list[dict]:
+    return [found[0] for found in db.execute("SELECT source_urls FROM jobs ORDER BY id")]
+
+
+def test_save_posting_records_where_it_was_found(db: psycopg.Connection) -> None:
+    source_id, run_id = add_source(db)
+
+    save_posting(db, posting(), source_id, run_id)
+
+    assert source_urls(db) == [{"demo": "https://x.test/jobs/1"}]
+
+
+def test_save_posting_keys_the_link_by_the_name_of_its_source(db: psycopg.Connection) -> None:
+    source_id, run_id = add_source(db, name="himalayas")
+
+    save_posting(db, posting(), source_id, run_id)
+
+    assert source_urls(db) == [{"himalayas": "https://x.test/jobs/1"}]
+
+
+def test_save_posting_without_a_link_has_no_source_urls(db: psycopg.Connection) -> None:
+    source_id, run_id = add_source(db)
+
+    save_posting(db, posting(url=None), source_id, run_id)
+
+    assert source_urls(db) == [{}]
+
+
+def test_a_skipped_duplicate_leaves_the_saved_source_urls_alone(db: psycopg.Connection) -> None:
+    source_id, run_id = add_source(db)
+    save_posting(db, posting(), source_id, run_id)
+    other_id, other_run = add_source(db, name="other")
+
+    assert save_posting(db, posting(), other_id, other_run) is False
+
+    assert source_urls(db) == [{"demo": "https://x.test/jobs/1"}]
+
+
+def test_save_failure_records_where_it_was_found(db: psycopg.Connection) -> None:
+    source_id, run_id = add_source(db)
+    failure = ParseFailure(raw={"url": "https://x.test/jobs/9"}, reason="title: Field required")
+
+    save_failure(db, failure, source_id, run_id)
+
+    assert source_urls(db) == [{"demo": "https://x.test/jobs/9"}]
+
+
+@pytest.mark.parametrize("raw", [{"title": "no link"}, {"url": 5}, "oops"])
+def test_save_failure_without_a_usable_link_has_no_source_urls(
+    db: psycopg.Connection, raw: object
+) -> None:
+    source_id, run_id = add_source(db)
+
+    save_failure(db, ParseFailure(raw=raw, reason="broken"), source_id, run_id)
+
+    assert source_urls(db) == [{}]

@@ -126,6 +126,18 @@ def job_count(test_db_url: str, source: int) -> int:
 # ---- a normal fetch ------------------------------------------------------------------------
 
 
+def test_a_fetch_records_the_link_under_the_name_of_its_source(
+    test_db_url: str, source_id: int
+) -> None:
+    client, _ = client_returning([item("a")])
+
+    run_fetch(test_db_url, source_id, client)
+
+    name = rows(test_db_url, "SELECT name FROM sources WHERE id = %s", (source_id,))[0][0]
+    saved = rows(test_db_url, "SELECT source_urls FROM jobs WHERE source_id = %s", (source_id,))
+    assert saved == [({name: item("a")["url"]},)]
+
+
 def test_a_fetch_saves_the_postings_and_closes_the_run(test_db_url: str, source_id: int) -> None:
     items = [item("a"), item("b"), item("c", company="Beta")]
     client, calls = client_returning(items)

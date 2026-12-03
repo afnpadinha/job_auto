@@ -102,7 +102,7 @@ The agent connects to `imap.mail.me.com:993` and only ever opens that one folder
 | api / ats | fields map straight onto the job. The description is converted from HTML to **plain text** (line breaks, list items and punctuation kept); the original HTML stays in `raw` |
 | email | title, company, location and link come from the email. The full description is fetched from the company's ATS or careers page. If none is found, the email snippet is used and the job is marked partial |
 | Messy text | hours, work mode and contract type are read by the LLM |
-| Writes | `jobs`, with `raw` always saved |
+| Writes | `jobs`, with `raw` always saved and `source_urls` set to `{source name: link}` for the source that found it (empty when the posting has no link) |
 | On failure | status `extraction_failed`, `extraction_attempts` + 1, `last_error` set; retried on later runs and listed in `extraction_failures` |
 
 The minimum to count as a job is company, title and description. The database rejects anything less unless it's marked `extraction_failed`.
