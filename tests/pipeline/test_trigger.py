@@ -50,6 +50,37 @@ def test_start_run_opens_a_run_and_the_source_is_no_longer_due(db: psycopg.Conne
     assert due_sources(db) == []
 
 
+def test_start_run_refuses_a_source_that_is_already_running(db: psycopg.Connection) -> None:
+    source_id = add_source(db, "demo")
+
+    first = start_run(db, source_id)
+    second = start_run(db, source_id)
+
+    assert first is not None
+    assert second is None
+    count = db.execute(
+        "SELECT count(*) FROM source_runs WHERE source_id = %s", (source_id,)
+    ).fetchone()
+    assert count == (1,)
+
+
+def test_start_run_allows_different_sources_at_the_same_time(db: psycopg.Connection) -> None:
+    first = start_run(db, add_source(db, "one"))
+    second = start_run(db, add_source(db, "two"))
+
+    assert first is not None
+    assert second is not None
+
+
+def test_start_run_works_again_once_the_run_is_finished(db: psycopg.Connection) -> None:
+    source_id = add_source(db, "demo")
+    run_id = start_run(db, source_id)
+    assert run_id is not None
+    finish_run(db, run_id)
+
+    assert start_run(db, source_id) is not None
+
+
 def test_finish_run_records_counts_and_counts_as_a_success(db: psycopg.Connection) -> None:
     source_id = add_source(db, "demo")
     run_id = start_run(db, source_id)

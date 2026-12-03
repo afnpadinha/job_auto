@@ -450,6 +450,8 @@ The logbook: one row each time a source is checked.
 
 Unique `(id, source_id)` lets jobs and leads check that their run and source agree.
 
+A source can have only **one unfinished run** (`finished_at` empty) at a time: a unique index on `source_id` where `finished_at IS NULL`. The open row is the lock. A worker claims a source by inserting its run row before fetching, and the database rejects a second worker's insert, so two workers can never fetch the same source at once. The row stays open until `finish_run` closes it.
+
 **Used for:** scheduling (last run vs `fetch_every`), health ("3 failed runs in a row") and tracing which run found a job. The view `source_health` computes both; see `view.md`.
 
 ### `jobs`

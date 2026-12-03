@@ -196,6 +196,10 @@ CREATE TABLE source_runs (
   UNIQUE (id, source_id)   -- target for jobs/leads, so their run and source can't disagree
 );
 CREATE INDEX source_runs_source_idx ON source_runs (source_id, started_at DESC);
+-- One unfinished run per source. The row is the lock: a second worker that tries to
+-- start the same source is rejected by the database, so there is no gap between
+-- "check if running" and "start running" for two workers to slip into.
+CREATE UNIQUE INDEX source_runs_one_open_uq ON source_runs (source_id) WHERE finished_at IS NULL;
 
 -- One row per posting found.
 CREATE TABLE jobs (

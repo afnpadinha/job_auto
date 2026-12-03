@@ -34,17 +34,27 @@ def due_sources(conn: psycopg.Connection) -> list[DueSource]:
         return cur.fetchall()
 
 
-def start_run(conn: psycopg.Connection, source_id: int) -> int:
-    """Record that a source is being fetched now.
+def start_run(conn: psycopg.Connection, source_id: int) -> int | None:
+    """Claim a source by opening a run for it, unless it is already being fetched.
+
+    The open run row is the lock: the database allows only one unfinished run per
+    source, so of two workers calling this at once, exactly one gets a run.
+    Commit right after, so other workers can see the claim. A worker that calls this
+    while another's claim is still uncommitted waits until that one commits or rolls back.
 
     Returns:
-        The id of the new `source_runs` row.
+        The id of the new `source_runs` row, or None if the source already has an
+        unfinished run, in which case the caller must skip it.
     """
     row = conn.execute(
-        "INSERT INTO source_runs (source_id) VALUES (%s) RETURNING id", (source_id,)
+        """
+        INSERT INTO source_runs (source_id) VALUES (%s)
+        ON CONFLICT (source_id) WHERE finished_at IS NULL DO NOTHING
+        RETURNING id
+        """,
+        (source_id,),
     ).fetchone()
-    assert row is not None  # INSERT ... RETURNING always yields a row
-    return row[0]
+    return None if row is None else row[0]
 
 
 def finish_run(

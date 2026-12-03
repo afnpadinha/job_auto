@@ -78,7 +78,8 @@ The agent connects to `imap.mail.me.com:993` and only ever opens that one folder
 | Who | code |
 | When | every 15 minutes |
 | Reads | `source_health WHERE is_due` |
-| Writes | one `source_runs` row per due source |
+| Writes | one `source_runs` row per due source, committed straight away before fetching |
+| One at a time | the open run row is the lock: the database allows one unfinished run per source, so if two workers pick the same source, one gets the run and the other skips it |
 
 ### 1. Fetch
 | | |

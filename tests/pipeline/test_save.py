@@ -14,7 +14,9 @@ def add_source(db: psycopg.Connection) -> tuple[int, int]:
         "VALUES ('demo', 'job_board', 'api', 'https://x.test') RETURNING id"
     ).fetchone()
     assert row is not None
-    return row[0], start_run(db, row[0])
+    run_id = start_run(db, row[0])
+    assert run_id is not None
+    return row[0], run_id
 
 
 def posting(url: str | None = "https://x.test/jobs/1", company: str = "Acme") -> JobPosting:
