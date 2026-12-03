@@ -1,24 +1,17 @@
 # On going
 
-The current state of Job Scout. Updated after every step.
+The current step, what's next and what's still open. Updated after every step. When we move on from a step, it moves to `docs/regist.md`.
 
-## Done
+## Current step
 
-- Design docs: `docs/pipeline.md`, `docs/database.md`, `docs/view.md`
-- `db/schema.sql`: 23 tables, 3 views (`prompt_performance`, `rule_impact`, `source_health`), tested on Postgres 16
-- `docker-compose.yml` + `.env.example` for Postgres
-- `CLAUDE.md`, `write-code` and `commit` skills
-- Project skeleton (branch `setup`): `pyproject.toml` (uv, Ruff + pytest config), `uv.lock`, `src/job_scout/` package, one smoke test
-- Test Postgres fixture (`tests/conftest.py`): loads `db/schema.sql` into the database in `TEST_DATABASE_URL`, rolls back after each test. Verified on Postgres 16 in Docker (3 tests pass). Run with `uv run --env-file .env pytest`
-- DB connection helper (`src/job_scout/db/connection.py`): `database_url()` reads `DATABASE_URL`, `connect()` opens a psycopg connection. Tests written, the DB one not yet run on Docker
-- Postgres uses an uncommon host port (set in `docker-compose.yml`), because the usual ones are often taken
-- `sources.yaml` (arbeitnow, himalayas, linkedin, eu_startups, manual) + `src/job_scout/sources/sync.py`: `load_sources()` validates the YAML, `sync_sources()` upserts by name, never deletes, never re-activates a source switched off in the DB. Verified on Docker (13 tests pass)
-- `source_health` view (branch `0`): last run, last success, consecutive failures, `is_due` (ignores inactive and `paste` sources). 7 tests in `tests/db/test_source_health.py`; passed on a scratch Postgres 16 without `pg_trgm`, not yet on Docker
+- Pipeline step 0, Trigger (branch `0`): `src/job_scout/pipeline/trigger.py` with `due_sources()` (reads `source_health WHERE is_due`), `start_run()` (opens a `source_runs` row) and `finish_run()` (records counts or an error). None commit. 6 tests in `tests/pipeline/test_trigger.py`. Verified on Docker (26 tests pass)
 
 ## Next
 
-1. Pipeline step 0 (Trigger): a function that returns the due sources from `source_health`, and records a `source_runs` row for each
-2. First source parser: Arbeitnow (API)
+1. First source parser: Arbeitnow (API), plus the fetch step that calls the Trigger functions. Rules for it:
+   - `source_runs.failed` = postings in that run that could not be read. `source_runs.error` = the whole run failed.
+   - always log **why**: `error` gets the specific reason (status code, timeout, exception message), never just "failed". A posting that can't be read gets its reason in `jobs.last_error`
+2. The 15-minute worker loop, once there is a parser to run
 3. Skip sources that have no parser module (warning), once the first parser exists
 
 ## Open decisions

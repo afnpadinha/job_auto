@@ -1,0 +1,87 @@
+import psycopg
+import pytest
+
+from job_scout.pipeline.trigger import due_sources, finish_run, start_run
+
+
+def add_source(db: psycopg.Connection, name: str, method: str = "api", active: bool = True) -> int:
+    row = db.execute(
+        "INSERT INTO sources (name, kind, method, base_url, active) "
+        "VALUES (%s, 'job_board', %s, 'https://x.test', %s) RETURNING id",
+        (name, method, active),
+    ).fetchone()
+    assert row is not None
+    return row[0]
+
+
+def test_due_sources_returns_only_the_due_ones(db: psycopg.Connection) -> None:
+    due_id = add_source(db, "due")
+    add_source(db, "inactive", active=False)
+    add_source(db, "pasted", method="paste")
+    recent_id = add_source(db, "recent")
+    start_run(db, recent_id)
+
+    assert [(s.source_id, s.name, s.method) for s in due_sources(db)] == [(due_id, "due", "api")]
+
+
+def test_due_sources_lists_never_fetched_before_the_longest_waiting(
+    db: psycopg.Connection,
+) -> None:
+    old_id = add_source(db, "old")
+    db.execute(
+        "INSERT INTO source_runs (source_id, started_at) VALUES (%s, now() - interval '7 hours')",
+        (old_id,),
+    )
+    new_id = add_source(db, "never")
+
+    assert [s.source_id for s in due_sources(db)] == [new_id, old_id]
+
+
+def test_start_run_opens_a_run_and_the_source_is_no_longer_due(db: psycopg.Connection) -> None:
+    source_id = add_source(db, "demo")
+
+    run_id = start_run(db, source_id)
+
+    row = db.execute(
+        "SELECT source_id, started_at IS NOT NULL, finished_at FROM source_runs WHERE id = %s",
+        (run_id,),
+    ).fetchone()
+    assert row == (source_id, True, None)
+    assert due_sources(db) == []
+
+
+def test_finish_run_records_counts_and_counts_as_a_success(db: psycopg.Connection) -> None:
+    source_id = add_source(db, "demo")
+    run_id = start_run(db, source_id)
+
+    finish_run(db, run_id, found=10, new=4, failed=1)
+
+    run = db.execute(
+        "SELECT found, new, failed, error, finished_at IS NOT NULL FROM source_runs WHERE id = %s",
+        (run_id,),
+    ).fetchone()
+    assert run == (10, 4, 1, None, True)
+    health = db.execute(
+        "SELECT last_success_at IS NOT NULL, consecutive_failures FROM source_health "
+        "WHERE source_id = %s",
+        (source_id,),
+    ).fetchone()
+    assert health == (True, 0)
+
+
+def test_finish_run_with_an_error_counts_as_a_failure(db: psycopg.Connection) -> None:
+    source_id = add_source(db, "demo")
+    run_id = start_run(db, source_id)
+
+    finish_run(db, run_id, error="HTTP 500")
+
+    health = db.execute(
+        "SELECT last_success_at, consecutive_failures FROM source_health WHERE source_id = %s",
+        (source_id,),
+    ).fetchone()
+    assert health == (None, 1)
+
+
+def test_finish_run_rejects_an_unknown_run(db: psycopg.Connection) -> None:
+    with pytest.raises(ValueError, match="No source run with id"):
+        finish_run(db, run_id=-1)
