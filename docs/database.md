@@ -96,6 +96,7 @@ erDiagram
     int source_id FK
     int source_run_id FK
     text url UK
+    jsonb source_urls
     text title
     text location
     work_mode work_mode
@@ -463,7 +464,8 @@ One row per posting found.
 | company_id | bigint | FK → companies | |
 | source_id | bigint | NN, FK → sources | where it was found |
 | source_run_id | bigint | | which run found it; null if added by hand |
-| url | text | UQ | dedupe key; null only for pasted text without a link |
+| url | text | UQ | the job's canonical link: the **company's own page** whenever we could find it, else the page on the board; null only for pasted text without a link. Unique, so a job found on the company's page exists once |
+| source_urls | jsonb | NN, default `{}`, object of text values | the link to this job on each source that found it, keyed by `sources.name`: `{"arbeitnow": "https://...", "himalayas": "https://..."}`. Remembers what we have already seen when `url` is the company's page, and feeds "also on" |
 | title | text | | |
 | location | text | | |
 | work_mode | work_mode | | |

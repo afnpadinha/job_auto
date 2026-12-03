@@ -15,6 +15,7 @@ from uuid import uuid4
 import psycopg
 import pytest
 from psycopg import errors
+from psycopg.types.json import Jsonb
 
 # ---- helpers -------------------------------------------------------------------------------
 
@@ -388,6 +389,62 @@ def test_valid_job_hours_are_accepted(
     db: psycopg.Connection, hours_min: int | None, hours_max: int | None
 ) -> None:
     add_job(db, hours_min=hours_min, hours_max=hours_max)
+
+
+def set_source_urls(db: psycopg.Connection, job_id: int, value: Any) -> None:
+    """Try to store a value in source_urls. The value is sent as JSON, so any shape can be tried."""
+    db.execute("UPDATE jobs SET source_urls = %s WHERE id = %s", (Jsonb(value), job_id))
+
+
+def test_source_urls_start_as_an_empty_object(db: psycopg.Connection) -> None:
+    job_id = add_job(db)
+    row = db.execute("SELECT source_urls FROM jobs WHERE id = %s", (job_id,)).fetchone()
+    assert row == ({},)
+
+
+def test_source_urls_are_never_null(db: psycopg.Connection) -> None:
+    job_id = add_job(db)
+    rejects(
+        db, errors.NotNullViolation, "UPDATE jobs SET source_urls = NULL WHERE id = %s", (job_id,)
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [{}, {"arbeitnow": "https://x.test/a"}, {"arbeitnow": "https://x.test/a", "himalayas": "b"}],
+)
+def test_source_urls_accept_an_object_of_text_values(db: psycopg.Connection, value: Any) -> None:
+    set_source_urls(db, add_job(db), value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [[], ["https://x.test/a"], "https://x.test/a", 1, None],
+    ids=["empty list", "list", "text", "number", "json null"],
+)
+def test_source_urls_must_be_an_object(db: psycopg.Connection, value: Any) -> None:
+    job_id = add_job(db)
+    rejects(
+        db,
+        errors.CheckViolation,
+        "UPDATE jobs SET source_urls = %s WHERE id = %s",
+        (Jsonb(value), job_id),
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [{"a": 1}, {"a": None}, {"a": ["x"]}, {"a": {"b": "c"}}, {"a": "ok", "b": 2}],
+    ids=["number", "null", "list", "object", "one bad value"],
+)
+def test_source_urls_values_must_be_text(db: psycopg.Connection, value: Any) -> None:
+    job_id = add_job(db)
+    rejects(
+        db,
+        errors.CheckViolation,
+        "UPDATE jobs SET source_urls = %s WHERE id = %s",
+        (Jsonb(value), job_id),
+    )
 
 
 def test_a_job_cannot_be_a_duplicate_of_itself(db: psycopg.Connection) -> None:
