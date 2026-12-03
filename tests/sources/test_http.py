@@ -3,8 +3,9 @@ from collections.abc import Callable
 import httpx
 import pytest
 
+from job_scout.http import USER_AGENT
 from job_scout.sources.errors import FetchError
-from job_scout.sources.http import USER_AGENT, get_json
+from job_scout.sources.http import get_json
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
