@@ -57,7 +57,7 @@ Remotive also has a free API, but its public feed is small and delayed by 24 hou
 **LinkedIn:** there's no public API, and scraping breaks its terms and risks your account. Job alert emails are the safe route.
 
 **How sources get into the database**
-1. **Starting list:** `sources.yaml` in the repo, synced into `sources` when the worker starts (matched by `name`). Each entry needs a parser module with the same name, otherwise it's skipped with a warning.
+1. **Starting list:** `sources.yaml` in the repo, synced into `sources` at the start of every worker cycle (matched by `name`), so an edit needs no restart. The file is the boss of the sources it lists: new entries are inserted, existing ones updated (including `active`), and a source dropped from the file is **switched off**, never deleted. Careers-page sources are created by the app and never touched by the sync. An empty or broken file is refused and logged, and the worker carries on with what is in the database. Each entry needs a parser module with the same name, otherwise it's skipped with a warning.
 2. **Careers pages:** created automatically when a company you care about (a lead, or a job you said yes to) has a careers page on a known ATS.
 3. **Discovery (later):** the learner proposes new sources, and you approve them like rules.
 

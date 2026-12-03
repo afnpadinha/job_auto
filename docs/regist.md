@@ -4,6 +4,7 @@ Finished steps, newest first. A step moves here from `on_going.md` once we move 
 
 | Step | Branch | Commit | What was built |
 |---|---|---|---|
+| Dedupe in the worker | `4` | `c8d7c6d` | `run_cycle` calls `dedupe_new_jobs` after all the fetches, every cycle (also when nothing was fetched, so a failed dedupe is caught up). `CycleReport` gains `duplicates` and `dedupe_error`; a failure is logged and returned, never raised. 5 tests. |
 | Source links on save | `4` | `0251cd5` | `save_posting` and `save_failure` store `{source name: link}` in `jobs.source_urls` (name read in SQL, `{}` without a link). |
 | OpenRouter embeddings client | `3` | `e0603f8` | `llm/errors.py` (`LlmError` with kinds missing_key, timeout, network, rate_limited, auth, http_error, bad_response, other) and `llm/openrouter.py`: `embed(client, texts)` sends many texts per request in batches of 64 (the free quota is about 50 requests a day), returns one vector per text in order, checks the answer with pydantic, handles an error hidden in a 200 answer. The key comes from `FREE_KEY` and never appears in an error. No call logging. Never run against the real service. |
 | Shared HTTP layer | `3` | `33c50ee` | `job_scout/http.py`: `request_json()` (GET or POST, user agent, headers, timeout) raises `HttpError(kind, reason, status)`. `sources/http.py`'s `get_json` is a thin wrapper that maps it to `FetchError` as before. |
