@@ -4,13 +4,11 @@ None of these functions commit. The caller owns the transaction.
 """
 
 from dataclasses import dataclass
-from typing import Literal
 
 import psycopg
 from psycopg.rows import class_row
 
-# Mirrors the run_error_type enum in db/schema.sql; the database rejects anything else too.
-RunErrorType = Literal["http_error", "blocked", "timeout", "network", "bad_response", "other"]
+from job_scout.sources.errors import RunErrorType
 
 
 @dataclass(frozen=True)

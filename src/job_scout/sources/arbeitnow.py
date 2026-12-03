@@ -6,10 +6,15 @@ Arbeitnow asks for a link back to their site when its jobs are shown.
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
 from pydantic import ValidationError
 
+from job_scout.sources.errors import FetchError
+from job_scout.sources.http import get_json
 from job_scout.sources.models import EmploymentType, JobPosting, ParseFailure, ParseResult
 from job_scout.text import html_to_text
+
+API_URL = "https://www.arbeitnow.com/api/job-board-api"
 
 # Only labels that clearly name an employment type. Arbeitnow mixes German, English and
 # French here, and many labels are about seniority or contract length, not hours, so
@@ -34,6 +39,25 @@ _EMPLOYMENT_TYPES: dict[str, EmploymentType] = {
     "freiberufler / selbstständiger": "freelance",
     "auto-entrepreneur/indépendant": "freelance",
 }
+
+
+def fetch_page(client: httpx.Client, page: int = 1) -> dict[str, Any]:
+    """Fetch one page of the Arbeitnow API (300 postings, newest first).
+
+    Args:
+        client: The HTTP client to use.
+        page: The page number, starting at 1.
+
+    Returns:
+        The decoded JSON, ready for `parse_arbeitnow`.
+
+    Raises:
+        FetchError: If the request fails or the response is not what we expect.
+    """
+    payload = get_json(client, API_URL, params={"page": page})
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        raise FetchError("bad_response", "Arbeitnow response has no 'data' list")
+    return payload
 
 
 def parse_arbeitnow(payload: dict[str, Any]) -> ParseResult:

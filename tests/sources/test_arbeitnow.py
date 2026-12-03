@@ -4,9 +4,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
-from job_scout.sources.arbeitnow import parse_arbeitnow
+from job_scout.sources.arbeitnow import API_URL, fetch_page, parse_arbeitnow
+from job_scout.sources.errors import FetchError
 
 SAMPLE_FILE = Path(__file__).parent.parent / "fixtures" / "arbeitnow_sample.json"
 
@@ -124,3 +126,48 @@ def test_an_item_that_is_not_an_object_is_a_failure(payload: dict[str, Any]) -> 
 def test_a_response_without_a_data_list_raises(bad: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="no 'data' list"):
         parse_arbeitnow(bad)
+
+
+def client_returning(body: Any) -> tuple[httpx.Client, list[httpx.Request]]:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=body)
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), seen
+
+
+def test_fetch_page_asks_the_api_for_the_requested_page(payload: dict[str, Any]) -> None:
+    client, seen = client_returning(payload)
+
+    result = fetch_page(client, page=2)
+
+    assert result == payload
+    assert str(seen[0].url) == f"{API_URL}?page=2"
+
+
+def test_fetch_page_starts_at_page_one(payload: dict[str, Any]) -> None:
+    client, seen = client_returning(payload)
+    fetch_page(client)
+    assert seen[0].url.params["page"] == "1"
+
+
+@pytest.mark.parametrize("bad", [{}, {"data": None}, ["not", "an", "object"], "oops"])
+def test_fetch_page_rejects_a_response_without_a_data_list(bad: Any) -> None:
+    client, _ = client_returning(bad)
+
+    with pytest.raises(FetchError) as caught:
+        fetch_page(client)
+
+    assert caught.value.error_type == "bad_response"
+    assert "no 'data' list" in caught.value.reason
+
+
+def test_fetch_page_passes_on_a_failed_request() -> None:
+    client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(503)))
+
+    with pytest.raises(FetchError) as caught:
+        fetch_page(client)
+
+    assert caught.value.error_type == "http_error"
