@@ -13,6 +13,7 @@ import httpx
 import psycopg
 import pytest
 
+from job_scout.pipeline import worker
 from job_scout.pipeline.fetch import FetchOutcome
 from job_scout.pipeline.trigger import finish_run, start_run
 from job_scout.pipeline.worker import Fetcher, run_cycle
@@ -39,12 +40,26 @@ def make_sources(test_db_url: str, schema_loaded: None) -> Iterator[MakeSources]
     yield create
 
     with psycopg.connect(test_db_url) as conn:
+        company_ids = [
+            found[0]
+            for found in conn.execute(
+                "SELECT DISTINCT company_id FROM jobs "
+                "WHERE company_id IS NOT NULL AND source_id IN "
+                "(SELECT id FROM sources WHERE name LIKE %s)",
+                (f"{prefix}-%",),
+            )
+        ]
+        conn.execute(
+            "DELETE FROM jobs WHERE source_id IN (SELECT id FROM sources WHERE name LIKE %s)",
+            (f"{prefix}-%",),
+        )
         conn.execute(
             "DELETE FROM source_runs WHERE source_id IN "
             "(SELECT id FROM sources WHERE name LIKE %s)",
             (f"{prefix}-%",),
         )
         conn.execute("DELETE FROM sources WHERE name LIKE %s", (f"{prefix}-%",))
+        conn.execute("DELETE FROM companies WHERE id = ANY(%s)", (company_ids,))
 
 
 @pytest.fixture
@@ -233,3 +248,166 @@ def test_two_workers_running_a_cycle_at_once_fetch_each_source_exactly_once(
             (name,),
         ).fetchone()
     assert runs == (1,)
+
+
+# ---- dedupe at the end of a cycle ------------------------------------------------------------
+
+TEXT = "We are looking for a Python developer. You will build APIs and work in a small team."
+
+
+def save_twins(conn: psycopg.Connection, source_id: int, count: int = 2) -> list[int]:
+    """Save identical jobs of one new company, like a fetch step would, and commit."""
+    company = conn.execute(
+        "INSERT INTO companies (name) VALUES (%s) RETURNING id", (f"Co {uuid4().hex}",)
+    ).fetchone()
+    assert company is not None
+    ids = []
+    for _ in range(count):
+        job = conn.execute(
+            "INSERT INTO jobs (company_id, source_id, url, title, description) "
+            "VALUES (%s, %s, %s, 'Developer', %s) RETURNING id",
+            (company[0], source_id, f"https://x.test/{uuid4().hex}", TEXT),
+        ).fetchone()
+        assert job is not None
+        ids.append(job[0])
+    conn.commit()
+    return ids
+
+
+def save_twins_for(test_db_url: str, name: str, count: int = 2) -> list[int]:
+    with psycopg.connect(test_db_url) as conn:
+        row = conn.execute("SELECT id FROM sources WHERE name = %s", (name,)).fetchone()
+        assert row is not None
+        return save_twins(conn, row[0], count)
+
+
+def duplicates_of(test_db_url: str, job_ids: list[int]) -> list[int | None]:
+    with psycopg.connect(test_db_url) as conn:
+        rows = conn.execute(
+            "SELECT duplicate_of FROM jobs WHERE id = ANY(%s) ORDER BY id", (job_ids,)
+        ).fetchall()
+    return [row[0] for row in rows]
+
+
+def test_a_cycle_dedupes_the_jobs_its_fetches_saved(
+    test_db_url: str, make_sources: MakeSources, client: httpx.Client
+) -> None:
+    (name,) = make_sources(1)
+    saved: list[int] = []
+
+    def fetch(conn: psycopg.Connection, client: httpx.Client, source_id: int) -> FetchOutcome:
+        saved.extend(save_twins(conn, source_id))
+        outcome = claim_and_finish(conn, source_id)
+        assert outcome is not None
+        return outcome
+
+    report = run_cycle(test_db_url, client, {name: fetch})
+
+    assert report.dedupe_error is None
+    assert report.duplicates == 1
+    assert duplicates_of(test_db_url, saved) == [None, saved[0]]
+
+
+def test_a_cycle_dedupes_what_an_earlier_cycle_left_even_if_nothing_is_fetched(
+    test_db_url: str, make_sources: MakeSources, client: httpx.Client
+) -> None:
+    (name,) = make_sources(1)
+    jobs = save_twins_for(test_db_url, name)
+
+    report = run_cycle(test_db_url, client, {})  # the source has no parser: nothing is fetched
+
+    assert report.results == []
+    assert report.duplicates == 1
+    assert duplicates_of(test_db_url, jobs) == [None, jobs[0]]
+
+
+def test_the_dedupe_runs_after_every_fetch_has_finished(
+    test_db_url: str,
+    make_sources: MakeSources,
+    client: httpx.Client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, second = make_sources(2)
+    order: list[str] = []
+    real_dedupe = worker.dedupe_new_jobs
+
+    def fetch(conn: psycopg.Connection, client: httpx.Client, source_id: int) -> FetchOutcome:
+        save_twins(conn, source_id, count=1)
+        outcome = claim_and_finish(conn, source_id)
+        assert outcome is not None
+        order.append("fetch")
+        return outcome
+
+    def watching_dedupe(conn: psycopg.Connection) -> int:
+        order.append("dedupe")
+        return real_dedupe(conn)
+
+    monkeypatch.setattr(worker, "dedupe_new_jobs", watching_dedupe)
+
+    run_cycle(test_db_url, client, {first: fetch, second: fetch}, max_workers=2)
+
+    assert order == ["fetch", "fetch", "dedupe"]
+
+
+def test_a_failing_dedupe_is_reported_and_keeps_the_fetched_jobs(
+    test_db_url: str,
+    make_sources: MakeSources,
+    client: httpx.Client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (name,) = make_sources(1)
+
+    def fetch(conn: psycopg.Connection, client: httpx.Client, source_id: int) -> FetchOutcome:
+        save_twins(conn, source_id)
+        outcome = claim_and_finish(conn, source_id)
+        assert outcome is not None
+        return outcome
+
+    def broken(conn: psycopg.Connection) -> int:
+        raise RuntimeError("dedupe bug")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "dedupe_new_jobs", broken)
+        report = run_cycle(test_db_url, client, {name: fetch})
+
+    assert isinstance(report.dedupe_error, RuntimeError)
+    assert report.duplicates == 0
+    assert fetched(report.results, name).outcome is not None  # the fetch is not undone
+    with psycopg.connect(test_db_url) as conn:
+        count = conn.execute(
+            "SELECT count(*) FROM jobs j JOIN sources s ON s.id = j.source_id WHERE s.name = %s",
+            (name,),
+        ).fetchone()
+    assert count == (2,)
+
+    # the next cycle picks them up
+    assert run_cycle(test_db_url, client, {}).duplicates == 1
+
+
+def test_two_cycles_deduping_at_the_same_time_end_with_one_original_per_company(
+    test_db_url: str,
+    make_sources: MakeSources,
+    client: httpx.Client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (name,) = make_sources(1)
+    # Two sweeps visit jobs in the same order, so they mostly handle the same job together,
+    # which is harmless. This checks that the cycles do not crash or corrupt each other.
+    # The company lock itself is proven in test_dedupe_concurrency.py, with two workers
+    # handling two different twin jobs at once.
+    pairs = [save_twins_for(test_db_url, name) for _ in range(10)]
+    both_ready = Barrier(2)
+    real_dedupe = worker.dedupe_new_jobs
+
+    def meeting_dedupe(conn: psycopg.Connection) -> int:
+        both_ready.wait(timeout=10)  # both cycles reach the dedupe step together
+        return real_dedupe(conn)
+
+    monkeypatch.setattr(worker, "dedupe_new_jobs", meeting_dedupe)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(run_cycle, test_db_url, client, {}) for _ in range(2)]
+        reports = [future.result() for future in futures]  # re-raises a crash in either cycle
+
+    assert all(report.dedupe_error is None for report in reports)
+    for pair in pairs:
+        assert duplicates_of(test_db_url, pair) == [None, pair[0]]

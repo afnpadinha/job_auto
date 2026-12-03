@@ -78,7 +78,7 @@ The agent connects to `imap.mail.me.com:993` and only ever opens that one folder
 | Who | code |
 | When | every 15 minutes |
 | First | close runs left open for more than 12 minutes (a crashed worker) as failed, "abandoned", so their source is not blocked forever |
-| Then | fetch the due sources side by side (at most 4 at a time, one thread and one database connection each). A due source with no parser is skipped with a warning. A source that fails does not stop the others: its error is logged and kept in its run |
+| Then | fetch the due sources side by side (at most 4 at a time, one thread and one database connection each). A due source with no parser is skipped with a warning. A source that fails does not stop the others: its error is logged and kept in its run<br>When the fetches are done, **dedupe runs on every new job**, also when nothing was fetched, so a failed dedupe is picked up by the next cycle. A dedupe error is logged and kept in the cycle report; the fetched jobs stay saved |
 | Reads | `source_health WHERE is_due` |
 | Writes | one `source_runs` row per due source, committed straight away before fetching |
 | One at a time | the open run row is the lock: the database allows one unfinished run per source, so if two workers pick the same source, one gets the run and the other skips it |
