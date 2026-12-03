@@ -487,7 +487,7 @@ One row per posting found.
 2. Same `description_hash` (lowercased, punctuation and extra spaces removed; the description is already plain text) → duplicate.
 3. Otherwise, `similarity(description)` from `pg_trgm` above a threshold **and** a matching title → duplicate. The title check stops jobs that only share company boilerplate from merging. In testing, a board adding one "Apply via..." line dropped similarity to 0.82, so start the threshold around 0.8 and tune it.
 
-A duplicate keeps its row, points to the original through `duplicate_of`, and is hidden from review. Decisions and applications go on the original.
+The original is the job of that company that was deduped first. A duplicate always points to an original, never to another duplicate. A duplicate keeps its row, points to the original through `duplicate_of`, and is hidden from review. Decisions and applications go on the original.
 
 **Status flow:** `new` → `classified` → `reviewed` → `applied` → `archived`, or `extraction_failed` when parsing fails. It's updated in the same transaction as the row that causes the change.
 

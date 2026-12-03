@@ -112,7 +112,9 @@ The minimum to count as a job is company, title and description. The database re
 |---|---|
 | Who | code |
 | Steps | 1. find or create the company (case-insensitive name)<br>2. URL already seen → skip<br>3. same company + same `description_hash` → duplicate<br>4. same company + text similarity (`pg_trgm`) above ~0.8 **and** a matching title → duplicate |
-| Writes | `duplicate_of` on the new job |
+| Writes | `description_hash` and `duplicate_of` on the new job |
+| Original | the job of that company that was deduped **first**, not the one with the lowest id. One company is deduped by one worker at a time (a Postgres advisory lock), so two copies handled at once cannot both become originals |
+| Which jobs | `status = 'new'` with a company and a description and no `description_hash` yet. Extraction failures are skipped |
 | Result | **duplicates stop here.** They're kept, hidden from review, and shown as "also on" |
 
 ### 4. Enrich company
