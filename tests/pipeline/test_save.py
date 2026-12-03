@@ -214,3 +214,84 @@ def test_save_failure_without_a_usable_link_has_no_source_urls(
     save_failure(db, ParseFailure(raw=raw, reason="broken"), source_id, run_id)
 
     assert source_urls(db) == [{}]
+
+
+def fail_first(db: psycopg.Connection, source_id: int, run_id: int, url: str) -> int:
+    """Save a failed extraction for this URL and return its job id."""
+    failure = ParseFailure(raw={"url": url, "title": "T"}, reason="description: Field required")
+    assert save_failure(db, failure, source_id, run_id) is True
+    row = db.execute("SELECT id FROM jobs WHERE url = %s", (url,)).fetchone()
+    assert row is not None
+    return row[0]
+
+
+def test_a_posting_that_now_reads_well_repairs_the_failed_job_with_the_same_id(
+    db: psycopg.Connection,
+) -> None:
+    source_id, run_id = add_source(db)
+    url = "https://x.test/jobs/1"
+    job_id = fail_first(db, source_id, run_id, url)
+
+    assert save_posting(db, posting(url=url), source_id, run_id) is True
+
+    assert count_jobs(db) == 1
+    row = db.execute(
+        "SELECT id, status, last_error, title, description, company_id, location, work_mode, "
+        "employment_type, posted_at, raw FROM jobs"
+    ).fetchone()
+    assert row is not None
+    assert row[:5] == (job_id, "new", None, "Python Developer", "Build things.\n\nShip them.")
+    assert row[5] is not None  # now has a company
+    assert row[6:10] == ("Berlin", "remote", "full_time", datetime(2026, 12, 3, 8, tzinfo=UTC))
+    assert row[10] == posting().raw  # the good payload replaces the failed one
+
+
+def test_repairing_a_failed_job_keeps_the_links_of_every_source_that_found_it(
+    db: psycopg.Connection,
+) -> None:
+    first_source, first_run = add_source(db, "first")
+    second_source, second_run = add_source(db, "second")
+    url = "https://x.test/jobs/1"
+    fail_first(db, first_source, first_run, url)
+
+    save_posting(db, posting(url=url), second_source, second_run)
+
+    row = db.execute("SELECT source_id, source_run_id, source_urls FROM jobs").fetchone()
+    assert row == (second_source, second_run, {"first": url, "second": url})
+
+
+def test_repairing_a_failed_job_makes_it_visible_to_dedupe(db: psycopg.Connection) -> None:
+    source_id, run_id = add_source(db)
+    fail_first(db, source_id, run_id, "https://x.test/jobs/1")
+
+    save_posting(db, posting(url="https://x.test/jobs/1"), source_id, run_id)
+
+    row = db.execute(
+        "SELECT count(*) FROM jobs WHERE status = 'new' AND description_hash IS NULL "
+        "AND company_id IS NOT NULL AND description IS NOT NULL"
+    ).fetchone()
+    assert row == (1,)
+
+
+def test_a_job_that_moved_on_is_never_overwritten_by_a_later_posting(
+    db: psycopg.Connection,
+) -> None:
+    source_id, run_id = add_source(db)
+    url = "https://x.test/jobs/1"
+    save_posting(db, posting(url=url), source_id, run_id)
+    db.execute("UPDATE jobs SET status = 'applied', title = 'My edit' WHERE url = %s", (url,))
+
+    assert save_posting(db, posting(url=url), source_id, run_id) is False
+
+    assert db.execute("SELECT status, title FROM jobs").fetchone() == ("applied", "My edit")
+
+
+def test_a_second_failure_for_the_same_url_changes_nothing(db: psycopg.Connection) -> None:
+    source_id, run_id = add_source(db)
+    url = "https://x.test/jobs/1"
+    fail_first(db, source_id, run_id, url)
+
+    again = ParseFailure(raw={"url": url}, reason="another reason")
+    assert save_failure(db, again, source_id, run_id) is False
+
+    assert db.execute("SELECT last_error FROM jobs").fetchone() == ("description: Field required",)

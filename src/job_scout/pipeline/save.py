@@ -51,8 +51,14 @@ def save_posting(
 ) -> bool:
     """Save a posting as a new job, unless a job with the same URL already exists.
 
+    A job saved earlier as `extraction_failed` is not a real job yet, only a reserved URL, so
+    a posting that now reads well takes its place: the same row (same id) becomes a normal
+    `new` job, and the links of the sources that found it are kept. Any other existing job
+    is left alone. The database picks the winner when two workers do this at once.
+
     Returns:
-        True if a new job was saved, False if the URL was already known.
+        True if a new job was saved (or a failed one repaired), False if the URL was already
+        known.
     """
     company_id = find_or_create_company(conn, posting.company_name)
     row = conn.execute(
@@ -62,7 +68,15 @@ def save_posting(
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, """
         + _SOURCE_URLS_SQL
         + """)
-        ON CONFLICT (url) DO NOTHING
+        ON CONFLICT (url) DO UPDATE
+           SET company_id = EXCLUDED.company_id, source_id = EXCLUDED.source_id,
+               source_run_id = EXCLUDED.source_run_id, title = EXCLUDED.title,
+               location = EXCLUDED.location, work_mode = EXCLUDED.work_mode,
+               employment_type = EXCLUDED.employment_type, description = EXCLUDED.description,
+               raw = EXCLUDED.raw, posted_at = EXCLUDED.posted_at,
+               source_urls = jobs.source_urls || EXCLUDED.source_urls,
+               status = 'new', last_error = NULL
+         WHERE jobs.status = 'extraction_failed'
         RETURNING id
         """,
         (

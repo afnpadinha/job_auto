@@ -76,9 +76,11 @@ The agent connects to `imap.mail.me.com:993` and only ever opens that one folder
 | | |
 |---|---|
 | Who | code |
-| When | every 15 minutes |
+| When | every 15 minutes (`pipeline/runner.py`, started with `python -m job_scout`). A cycle that is still running is never cut short: the next one starts 15 minutes after it ends |
+| Before | sync `sources.yaml` into `sources` (see Sources, below). A bad file is logged and the cycle runs with what the database has |
 | First | close runs left open for more than 12 minutes (a crashed worker) as failed, "abandoned", so their source is not blocked forever |
 | Then | fetch the due sources side by side (at most 4 at a time, one thread and one database connection each). A due source with no parser is skipped with a warning. A source that fails does not stop the others: its error is logged and kept in its run<br>When the fetches are done, **dedupe runs on every new job**, also when nothing was fetched, so a failed dedupe is picked up by the next cycle. A dedupe error is logged and kept in the cycle report; the fetched jobs stay saved |
+| Stopping | SIGTERM (`docker stop`) or Ctrl+C: the running cycle finishes, the wait between cycles ends at once, no run is left open. A crashed cycle (database down, a bug) is logged and the loop tries again next time |
 | Reads | `source_health WHERE is_due` |
 | Writes | one `source_runs` row per due source, committed straight away before fetching |
 | One at a time | the open run row is the lock: the database allows one unfinished run per source, so if two workers pick the same source, one gets the run and the other skips it |
@@ -103,7 +105,7 @@ The agent connects to `imap.mail.me.com:993` and only ever opens that one folder
 | email | title, company, location and link come from the email. The full description is fetched from the company's ATS or careers page. If none is found, the email snippet is used and the job is marked partial |
 | Messy text | hours, work mode and contract type are read by the LLM |
 | Writes | `jobs`, with `raw` always saved and `source_urls` set to `{source name: link}` for the source that found it (empty when the posting has no link) |
-| On failure | status `extraction_failed`, `extraction_attempts` + 1, `last_error` set; retried on later runs and listed in `extraction_failures` |
+| On failure | status `extraction_failed`, `extraction_attempts` + 1, `last_error` set; retried on later runs and listed in `extraction_failures`. When the same URL later arrives readable, the failed row is repaired in place (same id, status `new`, links of both sources kept) instead of being skipped; a job in any other status is never overwritten. The database decides the winner if two workers do it at once |
 
 The minimum to count as a job is company, title and description. The database rejects anything less unless it's marked `extraction_failed`.
 

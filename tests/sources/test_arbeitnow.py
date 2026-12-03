@@ -34,6 +34,41 @@ def test_maps_the_basic_fields(payload: dict[str, Any]) -> None:
     assert first.posted_at == datetime.fromtimestamp(item["created_at"], tz=UTC)
 
 
+@pytest.mark.parametrize(
+    "created_at",
+    [10**30, -(10**30), 253402300800, 10**13, True, False, 1.5, "2024-01-01", None],
+    ids=[
+        "huge",
+        "hugely negative",
+        "first second of year 10000",
+        "milliseconds",
+        "true",
+        "false",
+        "float",
+        "text",
+        "null",
+    ],
+)
+def test_an_unusable_created_at_gives_no_date_but_keeps_the_posting(
+    payload: dict[str, Any], created_at: Any
+) -> None:
+    payload["data"][0]["created_at"] = created_at
+
+    result = parse_arbeitnow(payload)
+
+    assert result.failures == []
+    assert result.postings[0].posted_at is None
+    assert len(result.postings) == len(payload["data"])  # the rest of the page is untouched
+
+
+def test_the_postings_after_one_with_a_bad_date_still_have_theirs(payload: dict[str, Any]) -> None:
+    payload["data"][0]["created_at"] = 10**30
+
+    postings = parse_arbeitnow(payload).postings
+
+    assert postings[1].posted_at == datetime.fromtimestamp(payload["data"][1]["created_at"], tz=UTC)
+
+
 def test_description_is_plain_text_with_line_breaks_and_punctuation(
     payload: dict[str, Any],
 ) -> None:

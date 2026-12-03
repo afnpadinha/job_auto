@@ -119,9 +119,17 @@ def _employment_type(job_types: list[str]) -> EmploymentType | None:
 
 
 def _posted_at(created_at: object) -> datetime | None:
-    if isinstance(created_at, int):
+    """Read Arbeitnow's Unix timestamp, or None if it is missing or cannot be a real date.
+
+    A bad date must not cost us a valid posting (nor the rest of the page), so it becomes
+    None. `bool` is an `int` in Python, so it is ruled out by hand.
+    """
+    if not isinstance(created_at, int) or isinstance(created_at, bool):
+        return None
+    try:
         return datetime.fromtimestamp(created_at, tz=UTC)
-    return None
+    except (OverflowError, OSError, ValueError):  # which one depends on how far out of range
+        return None
 
 
 def _describe(error: Exception) -> str:
