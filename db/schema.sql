@@ -32,6 +32,8 @@ CREATE TYPE size_band          AS ENUM ('1_10', '11_50', '51_200', '201_1000', '
 CREATE TYPE rule_kind          AS ENUM ('filter', 'guidance');
 CREATE TYPE rule_status        AS ENUM ('proposed', 'active', 'disabled');
 CREATE TYPE prompt_status      AS ENUM ('draft', 'active', 'retired');
+-- Why a whole source run failed. 'blocked' = 403/429, the site refuses the scout.
+CREATE TYPE run_error_type     AS ENUM ('http_error', 'blocked', 'timeout', 'network', 'bad_response', 'other');
 
 
 -- ---------------------------------------------------------------------
@@ -188,7 +190,9 @@ CREATE TABLE source_runs (
   found       integer NOT NULL DEFAULT 0,
   new         integer NOT NULL DEFAULT 0,
   failed      integer NOT NULL DEFAULT 0,
-  error       text,
+  error       text,             -- the readable reason, e.g. "HTTP 503 from arbeitnow"
+  error_type  run_error_type,   -- the category, for counting errors per source
+  CHECK ((error IS NULL) = (error_type IS NULL)),
   UNIQUE (id, source_id)   -- target for jobs/leads, so their run and source can't disagree
 );
 CREATE INDEX source_runs_source_idx ON source_runs (source_id, started_at DESC);

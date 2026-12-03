@@ -1,6 +1,6 @@
 # Job Scout: database reference
 
-Postgres 16 with the `pg_trgm` extension. 23 tables, 3 views, 19 enums. The source of truth is `db/schema.sql`; this file explains it.
+Postgres 16 with the `pg_trgm` extension. 23 tables, 3 views, 20 enums. The source of truth is `db/schema.sql`; this file explains it.
 
 ## The idea in one paragraph
 
@@ -288,6 +288,7 @@ Fixed lists. Postgres rejects any value not listed. Add a value with `ALTER TYPE
 | `rule_kind` | filter, guidance | learned_rules |
 | `rule_status` | proposed, active, disabled | learned_rules |
 | `prompt_status` | draft, active, retired | prompts |
+| `run_error_type` | http_error, blocked, timeout, network, bad_response, other | source_runs |
 
 ---
 
@@ -442,7 +443,10 @@ The logbook: one row each time a source is checked.
 | source_id | bigint | NN, FK → sources | |
 | started_at, finished_at | timestamptz | | |
 | found, new, failed | integer | NN, default 0 | counts for the run |
-| error | text | | why it failed, if it did |
+| error | text | set together with `error_type` | the readable reason the whole run failed, e.g. "HTTP 503 from arbeitnow" |
+| error_type | run_error_type | set together with `error` | the category of the failure, for counting errors per source |
+
+`blocked` means 403 or 429: the site refuses the scout. Counting `error_type` per source over a month shows which sources keep failing and why, for example a site that has been down for weeks and should be replaced.
 
 Unique `(id, source_id)` lets jobs and leads check that their run and source agree.
 

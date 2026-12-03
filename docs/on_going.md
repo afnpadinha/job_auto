@@ -4,7 +4,7 @@ The current step, what's next and what's still open. Updated after every step. W
 
 ## Current step
 
-- Pipeline step 0, Trigger (branch `0`): `src/job_scout/pipeline/trigger.py` with `due_sources()` (reads `source_health WHERE is_due`), `start_run()` (opens a `source_runs` row) and `finish_run()` (records counts or an error). None commit. 6 tests in `tests/pipeline/test_trigger.py`. Verified on Docker (26 tests pass)
+- Error types on runs (branch `0`, not yet committed): new enum `run_error_type` (http_error, blocked, timeout, network, bad_response, other) and column `source_runs.error_type`, required together with `error`. `finish_run()` takes `error_type`. Schema change: `db/schema.sql` and `docs/database.md` updated together. 15 DB tests pass on a scratch Postgres 16, not yet on Docker. A later view (e.g. `source_errors`) can count errors per source and type per month
 
 ## Next
 

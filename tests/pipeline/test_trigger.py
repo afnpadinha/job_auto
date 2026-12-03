@@ -73,13 +73,31 @@ def test_finish_run_with_an_error_counts_as_a_failure(db: psycopg.Connection) ->
     source_id = add_source(db, "demo")
     run_id = start_run(db, source_id)
 
-    finish_run(db, run_id, error="HTTP 500")
+    finish_run(db, run_id, error="HTTP 500 from demo", error_type="http_error")
 
     health = db.execute(
         "SELECT last_success_at, consecutive_failures FROM source_health WHERE source_id = %s",
         (source_id,),
     ).fetchone()
     assert health == (None, 1)
+    saved = db.execute(
+        "SELECT error, error_type FROM source_runs WHERE id = %s", (run_id,)
+    ).fetchone()
+    assert saved == ("HTTP 500 from demo", "http_error")
+
+
+@pytest.mark.parametrize(
+    ("error", "error_type"),
+    [("HTTP 500", None), (None, "http_error")],
+    ids=["error without type", "type without error"],
+)
+def test_finish_run_needs_error_and_type_together(
+    db: psycopg.Connection, error: str | None, error_type: str | None
+) -> None:
+    run_id = start_run(db, add_source(db, "demo"))
+
+    with pytest.raises(psycopg.errors.CheckViolation):
+        finish_run(db, run_id, error=error, error_type=error_type)  # type: ignore[arg-type]
 
 
 def test_finish_run_rejects_an_unknown_run(db: psycopg.Connection) -> None:

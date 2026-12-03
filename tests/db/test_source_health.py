@@ -20,10 +20,11 @@ def add_run(
     db: psycopg.Connection, source_id: int, hours_ago: float, error: str | None = None
 ) -> None:
     db.execute(
-        "INSERT INTO source_runs (source_id, started_at, finished_at, error) "
+        "INSERT INTO source_runs (source_id, started_at, finished_at, error, error_type) "
         "VALUES (%(id)s, now() - make_interval(hours => %(h)s), "
-        "now() - make_interval(hours => %(h)s), %(error)s)",
-        {"id": source_id, "h": hours_ago, "error": error},
+        "now() - make_interval(hours => %(h)s), %(error)s, %(error_type)s)",
+        # the schema requires error and error_type together
+        {"id": source_id, "h": hours_ago, "error": error, "error_type": "other" if error else None},
     )
 
 

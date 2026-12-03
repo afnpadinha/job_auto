@@ -4,9 +4,13 @@ None of these functions commit. The caller owns the transaction.
 """
 
 from dataclasses import dataclass
+from typing import Literal
 
 import psycopg
 from psycopg.rows import class_row
+
+# Mirrors the run_error_type enum in db/schema.sql; the database rejects anything else too.
+RunErrorType = Literal["http_error", "blocked", "timeout", "network", "bad_response", "other"]
 
 
 @dataclass(frozen=True)
@@ -53,6 +57,7 @@ def finish_run(
     new: int = 0,
     failed: int = 0,
     error: str | None = None,
+    error_type: RunErrorType | None = None,
 ) -> None:
     """Close a run with its counts. A run with an `error` counts as failed.
 
@@ -62,18 +67,21 @@ def finish_run(
         found: Postings the source returned.
         new: Postings not seen before.
         failed: Postings that could not be read.
-        error: Why the whole run failed, if it did.
+        error: The readable reason the whole run failed, if it did.
+        error_type: The category of that failure. Must be given together with `error`.
 
     Raises:
         ValueError: If there is no run with this id.
+        psycopg.errors.CheckViolation: If only one of `error` and `error_type` is given.
     """
     cur = conn.execute(
         """
         UPDATE source_runs
-           SET finished_at = now(), found = %s, new = %s, failed = %s, error = %s
+           SET finished_at = now(), found = %s, new = %s, failed = %s,
+               error = %s, error_type = %s
          WHERE id = %s
         """,
-        (found, new, failed, error, run_id),
+        (found, new, failed, error, error_type, run_id),
     )
     if cur.rowcount == 0:
         raise ValueError(f"No source run with id {run_id}")
