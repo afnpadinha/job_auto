@@ -230,4 +230,4 @@ Health checks: `prompt_performance` (agreement, false positives, false negatives
 ## Schema changes this pipeline still needs
 
 - add `company_id` to `sources` (nullable), so a careers page source stays linked to its company
-- write the proposed views in `view.md`, starting with `review_queue`, `job_skill_match` and `source_health`
+- write the proposed views in `view.md`, starting with `review_queue` and `job_skill_match` (`source_health` is done)

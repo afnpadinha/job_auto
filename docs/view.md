@@ -24,7 +24,7 @@ Priority:
 | `source_value` | Insight | Proposed | Nice to have |
 | `prompt_performance` | Insight | Implemented | Useful |
 | `rule_impact` | Insight | Implemented | Useful |
-| `source_health` | Health | Proposed | Essential |
+| `source_health` | Health | Implemented | Essential |
 | `extraction_failures` | Health | Proposed | Useful |
 
 ---
@@ -209,16 +209,18 @@ Sort by `demanded_liked DESC` where `have_it` is false to get the skills that wo
 
 ## 4. Health: used by the worker
 
-### `source_health`
+### `source_health` (implemented)
 **Purpose:** the state of every source, and whether it's time to fetch it again.
 
 | Column | Meaning |
 |---|---|
-| source_id, name, active | which source |
-| last_run_at | latest run |
-| last_success_at | latest run without an error |
-| consecutive_failures | failed runs since the last success |
-| is_due | active and `now() - last_run_at >= fetch_every` (or never run) |
+| source_id, name, method, active | which source |
+| last_run_at | start of the latest run |
+| last_success_at | start of the latest run that finished without an error |
+| consecutive_failures | runs with an error since the last success (all of them if it never succeeded) |
+| is_due | active, not a `paste` source, and `now() - last_run_at >= fetch_every` (or never run) |
+
+`paste` sources are never due: a pasted job is processed when you paste it, not on a schedule.
 
 **Built from:** sources, source_runs.
 **Used by:** the scheduler (`SELECT * FROM source_health WHERE is_due`), and a warning on the review page when `consecutive_failures >= 3`.

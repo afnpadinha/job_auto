@@ -390,6 +390,30 @@ LEFT JOIN classifications c ON c.rejected_by_rule_id = r.id
 LEFT JOIN decisions d ON d.job_id = c.job_id OR d.lead_id = c.lead_id
 GROUP BY r.id;
 
+-- State of every source, and whether it is time to fetch it again. Read by the scheduler.
+-- A run succeeded if it finished without an error, and failed if it has an error.
+-- Paste sources are never due: pasted jobs are processed when you paste them.
+CREATE VIEW source_health AS
+SELECT s.id AS source_id, s.name, s.method, s.active,
+       r.last_run_at,
+       r.last_success_at,
+       r.consecutive_failures,
+       s.active AND s.method <> 'paste'
+         AND (r.last_run_at IS NULL OR now() - r.last_run_at >= s.fetch_every) AS is_due
+FROM sources s
+CROSS JOIN LATERAL (
+  SELECT x.last_run_at,
+         x.last_success_at,
+         (SELECT count(*) FROM source_runs f
+           WHERE f.source_id = s.id
+             AND f.error IS NOT NULL
+             AND f.started_at > coalesce(x.last_success_at, '-infinity')) AS consecutive_failures
+  FROM (SELECT max(started_at) AS last_run_at,
+               max(started_at) FILTER (WHERE error IS NULL AND finished_at IS NOT NULL)
+                 AS last_success_at
+        FROM source_runs WHERE source_id = s.id) x
+) r;
+
 
 -- ---------------------------------------------------------------------
 -- 6. Output: tailored CVs and applications

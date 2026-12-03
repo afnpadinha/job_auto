@@ -1,6 +1,6 @@
 # Job Scout: database reference
 
-Postgres 16 with the `pg_trgm` extension. 23 tables, 2 views, 19 enums. The source of truth is `db/schema.sql`; this file explains it.
+Postgres 16 with the `pg_trgm` extension. 23 tables, 3 views, 19 enums. The source of truth is `db/schema.sql`; this file explains it.
 
 ## The idea in one paragraph
 
@@ -446,7 +446,7 @@ The logbook: one row each time a source is checked.
 
 Unique `(id, source_id)` lets jobs and leads check that their run and source agree.
 
-**Used for:** scheduling (last run vs `fetch_every`), health ("3 failed runs in a row") and tracing which run found a job.
+**Used for:** scheduling (last run vs `fetch_every`), health ("3 failed runs in a row") and tracing which run found a job. The view `source_health` computes both; see `view.md`.
 
 ### `jobs`
 One row per posting found.
