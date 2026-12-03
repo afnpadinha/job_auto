@@ -90,6 +90,7 @@ The agent connects to `imap.mail.me.com:993` and only ever opens that one folder
 | email | open `Job Alerts`, read new emails, move them to `Processed` |
 | ats | GET the company's job feed |
 | Language gate | right after parsing: only **English** postings are kept. A posting with less than half of its title + description in English (German, French, Dutch...) is dropped before it is saved, and never enters the pipeline. It still counts in `found`, not in `new`. Detected by a local detector (no LLM) that splits the text by language. It leans towards keeping: a text whose language can't be detected is kept. This is the one case where a posting is not kept; the classifier's "requires German" filter rule is separate |
+| Order | claim the source (the open run row, committed), fetch, parse, language gate, then save the postings and close the run in one transaction. A posting the database cannot store (such as a NUL character) is counted in `failed` and logged, the others are saved. Anything unexpected rolls back that run's saves and closes it as `other` |
 | Writes | `source_runs` counts: found, new, failed, error |
 | On failure | the run records the reason in `error` and its category in `error_type` (timeout, network, blocked, http_error, bad_response, other). Three failed runs in a row show a warning on the review page (`source_health`) |
 
