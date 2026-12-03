@@ -484,12 +484,17 @@ One row per posting found.
 - **Check:** unless `status = extraction_failed`, the job must have `company_id`, `title` and `description`.
 - **FK** `(source_run_id, source_id)` → `source_runs(id, source_id)`: a job can't claim a run from a different source.
 
-**Duplicate detection** (the same posting on two boards):
-1. Only compare jobs of the same company.
-2. Same `description_hash` (lowercased, punctuation and extra spaces removed; the description is already plain text) → duplicate.
-3. Otherwise, `similarity(description)` from `pg_trgm` above a threshold **and** a matching title → duplicate. The title check stops jobs that only share company boilerplate from merging. In testing, a board adding one "Apply via..." line dropped similarity to 0.82, so start the threshold around 0.8 and tune it.
+**One entry per job.** The goal is one row per job. Whenever we can reach the company's own page for a posting, that page becomes `url`, and the unique index stops a second row for the same job, whichever board it came from. Duplicate detection below is the fallback for postings we cannot trace to the company's page (the company only posts on the board, or its site is out of reach).
 
-The original is the job of that company that was deduped first. A duplicate always points to an original, never to another duplicate. A duplicate keeps its row, points to the original through `duplicate_of`, and is hidden from review. Decisions and applications go on the original.
+**Duplicate detection** (the same posting on two boards):
+1. Only compare jobs of the same company, and only against originals that were already deduped.
+2. A location that is known on both jobs and is not the same place (one must start with the other, word for word: "Berlin" and "Berlin, Germany" match, "York" and "New York" do not) → not a duplicate. A missing location never contradicts.
+3. Same `description_hash` (lowercased, punctuation and extra spaces removed; the description is already plain text) → duplicate, whatever the date.
+4. Otherwise, `similarity(description)` from `pg_trgm` at least 0.8 **and** the same title (case, punctuation and tags such as "(m/f/d)" ignored; "Senior Python Developer" is not "Python Developer") **and** posted within 14 days of each other (`posted_at`, or `fetched_at` when the source gives no date) → duplicate. The title check stops jobs that only share company boilerplate from merging, and the location and date checks stop one template used for several real openings from merging. In testing, a board adding one "Apply via..." line dropped similarity to 0.82, so the threshold starts around 0.8 and is tuned with real data.
+5. When several originals match, the most similar wins, then the lowest id.
+6. Anything undecided stays an original.
+
+A duplicate keeps its row, points to the original through `duplicate_of`, and is hidden from review. Decisions and applications go on the original.
 
 **Status flow:** `new` → `classified` → `reviewed` → `applied` → `archived`, or `extraction_failed` when parsing fails. It's updated in the same transaction as the row that causes the change.
 

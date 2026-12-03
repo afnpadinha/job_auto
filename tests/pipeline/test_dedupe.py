@@ -1,5 +1,6 @@
-"""Exact-match dedupe: the hash itself, and the step against a real test Postgres."""
+"""Dedupe: the hash, and the whole ladder against a real test Postgres (needs pg_trgm)."""
 
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import psycopg
@@ -58,12 +59,27 @@ def make_source(db: psycopg.Connection) -> int:
 
 
 def make_job(
-    db: psycopg.Connection, company_id: int, source_id: int, description: str = TEXT
+    db: psycopg.Connection,
+    company_id: int,
+    source_id: int,
+    description: str = TEXT,
+    *,
+    title: str = "Developer",
+    location: str | None = None,
+    posted_at: datetime | None = None,
 ) -> int:
     row = db.execute(
-        "INSERT INTO jobs (company_id, source_id, url, title, description) "
-        "VALUES (%s, %s, %s, 'Developer', %s) RETURNING id",
-        (company_id, source_id, f"https://x.test/{uuid4().hex}", description),
+        "INSERT INTO jobs (company_id, source_id, url, title, location, description, posted_at) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+        (
+            company_id,
+            source_id,
+            f"https://x.test/{uuid4().hex}",
+            title,
+            location,
+            description,
+            posted_at,
+        ),
     ).fetchone()
     assert row is not None
     return row[0]
@@ -160,3 +176,103 @@ def test_a_job_without_a_description_cannot_be_deduped(db: psycopg.Connection) -
         dedupe_job(db, failed[0])
     with pytest.raises(ValueError, match="no company or description"):
         dedupe_job(db, 0)
+
+
+# ---- near copies: similarity, title, time and location ----------------------------------------
+
+LONG_TEXT = (
+    "We are looking for an experienced Python developer to join our platform team in Berlin. "
+    "You will design and build APIs, improve our data pipelines and review code with your "
+    "colleagues. We work with PostgreSQL, Docker and AWS, and we ship to production every day. "
+    "You bring several years of professional experience, good English and a love for clean "
+    "code. We offer flexible hours, a learning budget and a friendly team. Send us your CV."
+)
+NEAR_COPY = LONG_TEXT + " Apply via the job board."
+NOW = datetime(2026, 12, 1, tzinfo=UTC)
+
+
+def test_the_premise_of_the_near_copy_tests_holds(db: psycopg.Connection) -> None:
+    row = db.execute("SELECT similarity(%s, %s)", (LONG_TEXT, NEAR_COPY)).fetchone()
+    assert row is not None
+    assert row[0] > 0.85
+
+
+def test_a_near_copy_with_the_same_title_close_in_time_is_a_duplicate(
+    db: psycopg.Connection,
+) -> None:
+    company, source = make_company(db), make_source(db)
+    first = make_job(db, company, source, LONG_TEXT, title="Python Developer", posted_at=NOW)
+    second = make_job(
+        db,
+        company,
+        source,
+        NEAR_COPY,
+        title="Python Developer (m/f/d)",
+        posted_at=NOW + timedelta(days=3),
+    )
+    dedupe_job(db, first)
+
+    assert dedupe_job(db, second) == first
+
+
+def test_a_near_copy_with_another_title_is_not_a_duplicate(db: psycopg.Connection) -> None:
+    company, source = make_company(db), make_source(db)
+    first = make_job(db, company, source, LONG_TEXT, title="Python Developer", posted_at=NOW)
+    other = make_job(db, company, source, NEAR_COPY, title="Data Engineer", posted_at=NOW)
+    dedupe_job(db, first)
+
+    assert dedupe_job(db, other) is None
+
+
+def test_a_near_copy_posted_a_month_later_is_not_a_duplicate(db: psycopg.Connection) -> None:
+    company, source = make_company(db), make_source(db)
+    first = make_job(db, company, source, LONG_TEXT, posted_at=NOW)
+    later = make_job(db, company, source, NEAR_COPY, posted_at=NOW + timedelta(days=30))
+    dedupe_job(db, first)
+
+    assert dedupe_job(db, later) is None
+
+
+def test_an_exact_copy_posted_a_month_later_is_still_a_duplicate(db: psycopg.Connection) -> None:
+    company, source = make_company(db), make_source(db)
+    first = make_job(db, company, source, LONG_TEXT, posted_at=NOW)
+    later = make_job(db, company, source, LONG_TEXT, posted_at=NOW + timedelta(days=30))
+    dedupe_job(db, first)
+
+    assert dedupe_job(db, later) == first
+
+
+def test_the_same_text_in_another_city_is_not_a_duplicate(db: psycopg.Connection) -> None:
+    company, source = make_company(db), make_source(db)
+    berlin = make_job(db, company, source, LONG_TEXT, location="Berlin", posted_at=NOW)
+    exact = make_job(db, company, source, LONG_TEXT, location="Amsterdam", posted_at=NOW)
+    near = make_job(db, company, source, NEAR_COPY, location="Amsterdam", posted_at=NOW)
+    dedupe_job(db, berlin)
+
+    assert dedupe_job(db, exact) is None  # an original of its own now
+    assert dedupe_job(db, near) == exact  # same city as the Amsterdam original
+
+
+def test_berlin_and_berlin_germany_are_the_same_place(db: psycopg.Connection) -> None:
+    company, source = make_company(db), make_source(db)
+    first = make_job(db, company, source, LONG_TEXT, location="Berlin", posted_at=NOW)
+    second = make_job(db, company, source, NEAR_COPY, location="Berlin, Germany", posted_at=NOW)
+    dedupe_job(db, first)
+
+    assert dedupe_job(db, second) == first
+
+
+def test_a_different_text_with_the_same_title_is_not_a_duplicate(db: psycopg.Connection) -> None:
+    company, source = make_company(db), make_source(db)
+    first = make_job(db, company, source, LONG_TEXT, posted_at=NOW)
+    other = make_job(
+        db,
+        company,
+        source,
+        "Join our sales team and grow our customer base across the DACH region. You enjoy "
+        "calling people, closing deals and hitting targets. We pay a fixed salary and bonus.",
+        posted_at=NOW,
+    )
+    dedupe_job(db, first)
+
+    assert dedupe_job(db, other) is None
