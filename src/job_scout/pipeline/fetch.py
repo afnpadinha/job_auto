@@ -46,7 +46,7 @@ class FetchOutcome:
 
 
 def fetch_arbeitnow(
-    conn: psycopg.Connection, client: httpx.Client, source_id: int
+    conn: psycopg.Connection, client: httpx.Client, source_id: int, base_url: str
 ) -> FetchOutcome | None:
     """Fetch the newest Arbeitnow page and save its English postings.
 
@@ -56,6 +56,8 @@ def fetch_arbeitnow(
         conn: A connection of this worker. Do not share it with another thread.
         client: The HTTP client to use. Tests pass one with a fake transport.
         source_id: The id of the `arbeitnow` row in `sources`.
+        base_url: The API address of that row, so editing it in sources.yaml changes where
+            the fetch goes.
 
     Returns:
         What the fetch did, or None if the source is already being fetched by another
@@ -70,7 +72,7 @@ def fetch_arbeitnow(
     if run_id is None:
         return None
     try:
-        return _fetch_and_save(conn, client, source_id, run_id)
+        return _fetch_and_save(conn, client, source_id, run_id, base_url)
     except FetchError as error:
         _close_failed(conn, run_id, error.reason, error.error_type)
         return FetchOutcome(run_id=run_id, error=error)
@@ -80,10 +82,10 @@ def fetch_arbeitnow(
 
 
 def _fetch_and_save(
-    conn: psycopg.Connection, client: httpx.Client, source_id: int, run_id: int
+    conn: psycopg.Connection, client: httpx.Client, source_id: int, run_id: int, base_url: str
 ) -> FetchOutcome:
     """Fetch, parse and filter a page, then save it and close the run in one transaction."""
-    parsed = parse_arbeitnow(fetch_page(client))
+    parsed = parse_arbeitnow(fetch_page(client, base_url))
     english, dropped = keep_english(parsed.postings)
     found = len(parsed.postings) + len(parsed.failures)
     new = 0

@@ -90,7 +90,7 @@ The agent connects to `imap.mail.me.com:993` and only ever opens that one folder
 | | |
 |---|---|
 | Who | code |
-| api | GET the newest page: one request, a 20-second timeout, a User-Agent, redirects followed. Arbeitnow: only the first page (300 postings) per run, more pages only if jobs turn out to be missed |
+| api | GET the newest page from the source's `base_url` (the address in `sources.yaml`, handed to the fetcher by the worker, so editing it changes where the fetch goes): one request, a 20-second timeout, a User-Agent, redirects followed. Arbeitnow: only the first page (300 postings) per run, more pages only if jobs turn out to be missed |
 | email | open `Job Alerts`, read new emails, move them to `Processed` |
 | ats | GET the company's job feed |
 | Language gate | right after parsing: only **English** postings are kept. A posting with less than half of its title + description in English (German, French, Dutch...) is dropped before it is saved, and never enters the pipeline. It still counts in `found`, not in `new`. Detected by a local detector (no LLM) that splits the text by language. It leans towards keeping: a text whose language can't be detected is kept. This is the one case where a posting is not kept; the classifier's "requires German" filter rule is separate |

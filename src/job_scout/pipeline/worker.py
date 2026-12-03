@@ -22,8 +22,9 @@ from job_scout.pipeline.trigger import DueSource, close_abandoned_runs, due_sour
 
 logger = logging.getLogger(__name__)
 
-# A fetch step gets its own connection, a shared HTTP client and the source id.
-Fetcher = Callable[[psycopg.Connection, httpx.Client, int], FetchOutcome | None]
+# A fetch step gets its own connection, a shared HTTP client, the source id and the source's
+# `base_url` (so the address comes from sources.yaml, not from the code).
+Fetcher = Callable[[psycopg.Connection, httpx.Client, int, str], FetchOutcome | None]
 
 # One entry per parser, keyed by `sources.name`. A due source without an entry is skipped.
 FETCHERS: dict[str, Fetcher] = {"arbeitnow": fetch_arbeitnow}
@@ -117,7 +118,9 @@ def _fetch_source(
     """Fetch one source on its own connection. Never raises, so one source cannot stop others."""
     try:
         with connect(database_url) as conn:
-            return SourceResult(source.name, outcome=fetcher(conn, client, source.source_id))
+            return SourceResult(
+                source.name, outcome=fetcher(conn, client, source.source_id, source.base_url)
+            )
     except Exception as error:  # returned in the result and logged, so it is not swallowed
         logger.exception("Fetching source %s failed", source.name)
         return SourceResult(source.name, error=error)

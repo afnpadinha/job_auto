@@ -21,6 +21,8 @@ from job_scout.sources.errors import FetchError
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
+API_URL = "https://board.test/api/jobs"  # what sources.base_url holds in these tests
+
 ENGLISH_TEXT = (
     "We are looking for an experienced software engineer to join our team in Berlin. "
     "You will build modern web applications and work closely with your colleagues. "
@@ -99,10 +101,12 @@ def source_id(test_db_url: str, schema_loaded: None) -> Iterator[int]:
             conn.execute("DELETE FROM companies WHERE id = ANY(%s)", (company_ids,))
 
 
-def run_fetch(test_db_url: str, source: int, client: httpx.Client) -> FetchOutcome | None:
+def run_fetch(
+    test_db_url: str, source: int, client: httpx.Client, base_url: str = API_URL
+) -> FetchOutcome | None:
     """Fetch on a connection of its own, like a worker does."""
     with psycopg.connect(test_db_url) as conn:
-        return fetch_arbeitnow(conn, client, source)
+        return fetch_arbeitnow(conn, client, source, base_url)
 
 
 def rows(test_db_url: str, sql: str, params: tuple = ()) -> list[tuple]:
@@ -316,6 +320,18 @@ def test_an_error_while_saving_rolls_back_every_posting_and_is_logged(
         "RuntimeError: database broke",
         "other",
     )
+
+
+def test_the_fetch_goes_to_the_address_it_is_given(test_db_url: str, source_id: int) -> None:
+    requested: list[str] = []
+
+    def server(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url.copy_with(query=None)))
+        return httpx.Response(200, json={"data": []})
+
+    run_fetch(test_db_url, source_id, client_for(server), base_url="https://other.test/v2/jobs")
+
+    assert requested == ["https://other.test/v2/jobs"]
 
 
 # ---- a run that was closed while its worker was slow ---------------------------------------

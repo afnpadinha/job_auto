@@ -32,6 +32,17 @@ def test_due_sources_returns_only_the_due_ones(db: psycopg.Connection) -> None:
     assert [(s.source_id, s.name, s.method) for s in due_sources(db)] == [(due_id, "due", "api")]
 
 
+def test_due_sources_carry_the_base_url_stored_in_the_database(db: psycopg.Connection) -> None:
+    source_id = add_source(db, "demo")
+    db.execute(
+        "UPDATE sources SET base_url = 'https://elsewhere.test/api' WHERE id = %s", (source_id,)
+    )
+
+    [due] = due_sources(db)
+
+    assert (due.source_id, due.base_url) == (source_id, "https://elsewhere.test/api")
+
+
 def test_due_sources_lists_never_fetched_before_the_longest_waiting(
     db: psycopg.Connection,
 ) -> None:

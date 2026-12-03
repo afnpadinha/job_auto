@@ -25,6 +25,7 @@ class DueSource:
     source_id: int
     name: str
     method: str
+    base_url: str
 
 
 def due_sources(conn: psycopg.Connection) -> list[DueSource]:
@@ -32,10 +33,11 @@ def due_sources(conn: psycopg.Connection) -> list[DueSource]:
     with conn.cursor(row_factory=class_row(DueSource)) as cur:
         cur.execute(
             """
-            SELECT source_id, name, method
-            FROM source_health
-            WHERE is_due
-            ORDER BY last_run_at NULLS FIRST, source_id
+            SELECT h.source_id, h.name, h.method, s.base_url
+            FROM source_health h
+            JOIN sources s ON s.id = h.source_id
+            WHERE h.is_due
+            ORDER BY h.last_run_at NULLS FIRST, h.source_id
             """
         )
         return cur.fetchall()

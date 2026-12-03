@@ -174,7 +174,7 @@ def test_run_once_passes_the_fetchers_on(
     seen: list[object] = []
     monkeypatch.setattr(runner, "sync_sources_file", lambda url, path: True)
     monkeypatch.setattr(runner, "run_cycle", lambda url, c, fetchers: seen.append(fetchers))
-    fakes = {"demo": lambda conn, c, source_id: None}
+    fakes = {"demo": lambda conn, c, source_id, base_url: None}
 
     run_once("db", client, tmp_path / "s.yaml", fakes)
 

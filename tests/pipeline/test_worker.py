@@ -14,7 +14,7 @@ import psycopg
 import pytest
 
 from job_scout.pipeline import worker
-from job_scout.pipeline.fetch import FetchOutcome
+from job_scout.pipeline.fetch import FetchOutcome, fetch_arbeitnow
 from job_scout.pipeline.trigger import finish_run, start_run
 from job_scout.pipeline.worker import Fetcher, run_cycle
 
@@ -89,8 +89,8 @@ def test_every_due_source_with_a_parser_is_fetched(
 ) -> None:
     first, second = make_sources(2)
     fetchers: dict[str, Fetcher] = {
-        first: lambda conn, client, source_id: claim_and_finish(conn, source_id),
-        second: lambda conn, client, source_id: claim_and_finish(conn, source_id),
+        first: lambda conn, client, source_id, base_url: claim_and_finish(conn, source_id),
+        second: lambda conn, client, source_id, base_url: claim_and_finish(conn, source_id),
     }
 
     report = run_cycle(test_db_url, client, fetchers)
@@ -100,12 +100,64 @@ def test_every_due_source_with_a_parser_is_fetched(
     assert report.skipped == []
 
 
+def test_the_fetcher_gets_the_base_url_stored_for_its_source(
+    test_db_url: str, make_sources: MakeSources, client: httpx.Client
+) -> None:
+    (name,) = make_sources(1)
+    with psycopg.connect(test_db_url) as conn:
+        conn.execute(
+            "UPDATE sources SET base_url = 'https://changed.test/api' WHERE name = %s", (name,)
+        )
+    seen: list[str] = []
+
+    def fetch(
+        conn: psycopg.Connection, client: httpx.Client, source_id: int, base_url: str
+    ) -> FetchOutcome | None:
+        seen.append(base_url)
+        return claim_and_finish(conn, source_id)
+
+    run_cycle(test_db_url, client, {name: fetch})
+
+    assert seen == ["https://changed.test/api"]
+
+
+def test_editing_a_sources_address_changes_where_the_real_fetch_goes(
+    test_db_url: str, make_sources: MakeSources
+) -> None:
+    """The whole chain: sources row, due list, worker, Arbeitnow fetch, HTTP request."""
+    (name,) = make_sources(1)
+    requested: list[str] = []
+
+    def server(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url.copy_with(query=None)))
+        return httpx.Response(200, json={"data": []})
+
+    def cycle() -> None:
+        with httpx.Client(transport=httpx.MockTransport(server)) as http:
+            run_cycle(test_db_url, http, {name: fetch_arbeitnow})
+
+    with psycopg.connect(test_db_url) as conn:
+        conn.execute(
+            "UPDATE sources SET base_url = 'https://one.test/api' WHERE name = %s", (name,)
+        )
+    cycle()
+    with psycopg.connect(test_db_url) as conn:
+        conn.execute("UPDATE source_runs SET started_at = now() - interval '1 day'")
+        conn.execute("UPDATE source_runs SET finished_at = now() - interval '1 day'")
+        conn.execute(
+            "UPDATE sources SET base_url = 'https://two.test/api' WHERE name = %s", (name,)
+        )
+    cycle()
+
+    assert requested == ["https://one.test/api", "https://two.test/api"]
+
+
 def test_a_due_source_without_a_parser_is_skipped_and_not_run(
     test_db_url: str, make_sources: MakeSources, client: httpx.Client
 ) -> None:
     with_parser, without_parser = make_sources(2)
     fetchers: dict[str, Fetcher] = {
-        with_parser: lambda conn, client, source_id: claim_and_finish(conn, source_id)
+        with_parser: lambda conn, client, source_id, base_url: claim_and_finish(conn, source_id)
     }
 
     report = run_cycle(test_db_url, client, fetchers)
@@ -126,12 +178,14 @@ def test_a_failing_source_does_not_stop_the_others_and_its_error_is_reported(
 ) -> None:
     broken, healthy = make_sources(2)
 
-    def explode(conn: psycopg.Connection, client: httpx.Client, source_id: int) -> None:
+    def explode(
+        conn: psycopg.Connection, client: httpx.Client, source_id: int, base_url: str
+    ) -> None:
         raise RuntimeError("parser bug")
 
     fetchers: dict[str, Fetcher] = {
         broken: explode,
-        healthy: lambda conn, client, source_id: claim_and_finish(conn, source_id),
+        healthy: lambda conn, client, source_id, base_url: claim_and_finish(conn, source_id),
     }
 
     report = run_cycle(test_db_url, client, fetchers)
@@ -158,7 +212,7 @@ def test_an_abandoned_run_is_closed_and_its_source_fetched_in_the_same_cycle(
         )
 
     report = run_cycle(
-        test_db_url, client, {name: lambda conn, client, id: claim_and_finish(conn, id)}
+        test_db_url, client, {name: lambda conn, client, id, base_url: claim_and_finish(conn, id)}
     )
 
     assert report.abandoned == 1
@@ -173,7 +227,9 @@ def test_sources_are_fetched_at_the_same_time_each_on_its_own_connection(
     connection_ids: list[int] = []
     lock = Lock()
 
-    def fetch(conn: psycopg.Connection, client: httpx.Client, source_id: int) -> FetchOutcome:
+    def fetch(
+        conn: psycopg.Connection, client: httpx.Client, source_id: int, base_url: str
+    ) -> FetchOutcome:
         with lock:
             connection_ids.append(conn.info.backend_pid)
         # Only passes if all three fetches are running at once: one at a time would time out.
@@ -196,7 +252,9 @@ def test_max_workers_limits_how_many_sources_are_fetched_at_once(
     active = 0
     most_active = 0
 
-    def fetch(conn: psycopg.Connection, client: httpx.Client, source_id: int) -> FetchOutcome:
+    def fetch(
+        conn: psycopg.Connection, client: httpx.Client, source_id: int, base_url: str
+    ) -> FetchOutcome:
         nonlocal active, most_active
         with lock:
             active += 1
@@ -222,7 +280,7 @@ def test_two_workers_running_a_cycle_at_once_fetch_each_source_exactly_once(
     both_tried_to_claim = Barrier(2)
 
     def fetch(
-        conn: psycopg.Connection, client: httpx.Client, source_id: int
+        conn: psycopg.Connection, client: httpx.Client, source_id: int, base_url: str
     ) -> FetchOutcome | None:
         both_picked_it.wait(timeout=10)  # both cycles saw the source as due
         run_id = start_run(conn, source_id)
@@ -295,7 +353,9 @@ def test_a_cycle_dedupes_the_jobs_its_fetches_saved(
     (name,) = make_sources(1)
     saved: list[int] = []
 
-    def fetch(conn: psycopg.Connection, client: httpx.Client, source_id: int) -> FetchOutcome:
+    def fetch(
+        conn: psycopg.Connection, client: httpx.Client, source_id: int, base_url: str
+    ) -> FetchOutcome:
         saved.extend(save_twins(conn, source_id))
         outcome = claim_and_finish(conn, source_id)
         assert outcome is not None
@@ -331,7 +391,9 @@ def test_the_dedupe_runs_after_every_fetch_has_finished(
     order: list[str] = []
     real_dedupe = worker.dedupe_new_jobs
 
-    def fetch(conn: psycopg.Connection, client: httpx.Client, source_id: int) -> FetchOutcome:
+    def fetch(
+        conn: psycopg.Connection, client: httpx.Client, source_id: int, base_url: str
+    ) -> FetchOutcome:
         save_twins(conn, source_id, count=1)
         outcome = claim_and_finish(conn, source_id)
         assert outcome is not None
@@ -357,7 +419,9 @@ def test_a_failing_dedupe_is_reported_and_keeps_the_fetched_jobs(
 ) -> None:
     (name,) = make_sources(1)
 
-    def fetch(conn: psycopg.Connection, client: httpx.Client, source_id: int) -> FetchOutcome:
+    def fetch(
+        conn: psycopg.Connection, client: httpx.Client, source_id: int, base_url: str
+    ) -> FetchOutcome:
         save_twins(conn, source_id)
         outcome = claim_and_finish(conn, source_id)
         assert outcome is not None

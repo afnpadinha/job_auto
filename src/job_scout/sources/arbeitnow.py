@@ -14,8 +14,6 @@ from job_scout.sources.http import get_json
 from job_scout.sources.models import EmploymentType, JobPosting, ParseFailure, ParseResult
 from job_scout.text import html_to_text
 
-API_URL = "https://www.arbeitnow.com/api/job-board-api"
-
 # Only labels that clearly name an employment type. Arbeitnow mixes German, English and
 # French here, and many labels are about seniority or contract length, not hours, so
 # those are left empty on purpose and can be filled by the LLM later.
@@ -41,11 +39,12 @@ _EMPLOYMENT_TYPES: dict[str, EmploymentType] = {
 }
 
 
-def fetch_page(client: httpx.Client, page: int = 1) -> dict[str, Any]:
+def fetch_page(client: httpx.Client, url: str, page: int = 1) -> dict[str, Any]:
     """Fetch one page of the Arbeitnow API (300 postings, newest first).
 
     Args:
         client: The HTTP client to use.
+        url: The API address, from the source's `base_url`.
         page: The page number, starting at 1.
 
     Returns:
@@ -54,7 +53,7 @@ def fetch_page(client: httpx.Client, page: int = 1) -> dict[str, Any]:
     Raises:
         FetchError: If the request fails or the response is not what we expect.
     """
-    payload = get_json(client, API_URL, params={"page": page})
+    payload = get_json(client, url, params={"page": page})
     if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
         raise FetchError("bad_response", "Arbeitnow response has no 'data' list")
     return payload
