@@ -4,6 +4,7 @@ Finished steps, newest first. A step moves here from `on_going.md` once we move 
 
 | Step | Branch | Commit | What was built |
 |---|---|---|---|
+| Close abandoned runs | `2` | `f4640a3` | `close_abandoned_runs(conn, max_age=MAX_RUN_AGE)` in `pipeline/trigger.py`: closes runs still open after 12 minutes (under the 15 minute worker cycle) as failed, error "abandoned: run was still open after 12 minutes", type `other`, so a crashed worker cannot block its source. Counts as a failure in `source_health`. Tests include two workers closing the same stale runs at once. |
 | CI | `1` | `25a116b` | `.github/workflows/ci.yml`: on pushes and pull requests into `pipeline`, installs the locked dependencies, starts Postgres 16, runs `ruff check`, `ruff format --check` and `pytest`. Branch rules on GitHub: `pipeline` requires the `test` check, `main` is locked. |
 | One run per source | `1` | `14b1a3f` | Unique index `source_runs_one_open_uq` (one unfinished run per source), so the open run row is a lock. `start_run()` returns `int \| None`, None when the source is already running. Race test with two threads on separate connections (fails with two winners if the index is removed). Updated `schema.sql`, `database.md`, `pipeline.md`. |
 | Saving postings | `1` | `ab80fcc` | `pipeline/save.py`: `find_or_create_company()` (names matched ignoring case), `save_posting()` and `save_failure()` (an `extraction_failed` row with the reason in `last_error` and the original data in `raw`). `ON CONFLICT` stops duplicate companies and job URLs. None commit. |

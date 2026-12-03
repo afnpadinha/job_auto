@@ -162,8 +162,14 @@ CREATE TABLE companies (
   created_at  timestamptz NOT NULL DEFAULT now(),
   updated_at  timestamptz NOT NULL DEFAULT now(),
   -- Funding stages only make sense for startups and scaleups; any company can be public.
-  -- A 200-year-old private company has no stage (null).
-  CHECK (stage IS NULL OR stage = 'public' OR company_type IN ('startup', 'scaleup'))
+  -- A 200-year-old private company has no stage (null). A stage other than public needs the
+  -- type to be set: an empty type must fail, and `NULL IN (...)` alone would let it through.
+  CHECK (stage IS NULL OR stage = 'public'
+         OR coalesce(company_type IN ('startup', 'scaleup'), false)),
+  -- Only the clear contradictions are refused. Series A, series B and bootstrapped fit both
+  -- types, so they stay allowed. An empty type or stage passes: unknown is not a contradiction.
+  CHECK (NOT ((company_type = 'startup' AND stage = 'series_c_plus')
+           OR (company_type = 'scaleup' AND stage IN ('pre_seed', 'seed'))))
 );
 CREATE UNIQUE INDEX companies_name_lower_uq ON companies (lower(name));
 CREATE INDEX companies_type_idx ON companies (company_type);

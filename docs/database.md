@@ -408,7 +408,7 @@ Facts about a company only. Your pursuit of it lives in `leads`.
 | website, careers_url | text | | where to look |
 | about | text | | fetched site text, used for cover letter hooks |
 | company_type | company_type | indexed | startup, scaleup, corporate, agency... |
-| stage | company_stage | only for startups and scaleups, except `public` | funding stage; null for private established companies |
+| stage | company_stage | a stage other than `public` needs `company_type` startup or scaleup (an empty type is refused); `public` is allowed for any company | funding stage; null for private established companies. Whoever sets a stage sets the type in the same step. Only clear contradictions are refused: a startup is never `series_c_plus`, a scaleup is never `pre_seed` or `seed`. `series_a`, `series_b` and `bootstrapped` fit both types |
 | size_band | size_band | | headcount range |
 | founded_year | smallint | 1000-2100 | |
 | funding | jsonb | NN, default `[]` | `[{round, amount, date, source}]` |
