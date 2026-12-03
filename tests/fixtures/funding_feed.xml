@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Example Funding News</title>
+    <link>https://funding.example</link>
+    <description>Funding announcements</description>
+    <item>
+      <title>Alpine Robotics raises €5 million</title>
+      <link>https://funding.example/alpine-robotics?edition=eu&amp;lang=en</link>
+      <guid isPermaLink="false">funding-101</guid>
+      <description><![CDATA[<p>A <strong>seed</strong> round led by Example Ventures.</p>
+        <p>Hiring in Vienna &amp; Graz.</p>]]></description>
+      <pubDate>Tue, 01 Dec 2026 10:30:00 +0100</pubDate>
+      <content:encoded><![CDATA[<p>Alpine Robotics is hiring.</p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Unlinked funding announcement</title>
+      <guid isPermaLink="false">https://funding.example/not-a-permalink</guid>
+    </item>
+    <item>
+      <link>https://funding.example/lumen-labs</link>
+      <description>Lumen Labs sichert sich eine Finanzierung.</description>
+      <pubDate>unknown</pubDate>
+    </item>
+    <item>
+      <title>River Energy closes a Series A</title>
+      <guid>https://funding.example/river-energy</guid>
+    </item>
+    <item>
+      <title>Repeat of Alpine Robotics</title>
+      <link>https://funding.example/alpine-robotics</link>
+      <guid isPermaLink="false">funding-101</guid>
+    </item>
+  </channel>
+</rss>
