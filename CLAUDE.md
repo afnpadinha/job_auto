@@ -20,7 +20,7 @@ A personal agent that finds tech jobs and newly funded startups, classifies them
 - **pydantic** to validate every LLM output before it touches the database
 - **Ruff** for lint and format, **pytest** for tests
 
-Still open (see `docs/on_going.md`): the LLM provider and model, and the review page framework.
+Chosen so far (see `docs/on_going.md`): NVIDIA embeddings and Google Gemma, free, for dedupe only. The other steps' models are chosen by how sensitive their data is. Still open: the exact models, and the review page framework.
 
 ## Layout
 
