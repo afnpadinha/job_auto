@@ -20,3 +20,6 @@ output/
 .DS_Store
 .idea/
 .vscode/
+
+#Notes
+notes.txt
