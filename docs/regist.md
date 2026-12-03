@@ -4,6 +4,7 @@ Finished steps, newest first. A step moves here from `on_going.md` once we move 
 
 | Step | Branch | Commit | What was built |
 |---|---|---|---|
+| Arbeitnow HTTP call | `1` | `6f2780c` | `sources/errors.py` (`FetchError` with an `error_type` and a reason, `RunErrorType`), `sources/http.py` (`get_json()`: one GET, User-Agent, 20 second timeout, redirects followed, every failure typed), `arbeitnow.fetch_page()` for one page of 300. Tested with httpx's fake transport, no real network. |
 | Ignore personal notes | `1` | `6af8650` | `.gitignore` entry for `notes.txt`. |
 | Language gate: English only | `1` | `78b4535` | `src/job_scout/pipeline/language.py`: `keep_english()` keeps postings with at least half of their text in English (`ENGLISH_SHARE_MINIMUM = 0.5`) and drops the rest before they are saved. `lingua-language-detector` with six languages, local, leans towards keeping. On a real page of 300: 192 kept, 108 dropped. Updated `CLAUDE.md` (the one exception to "never delete"), `pipeline.md`, `database.md`. |
 | Arbeitnow parser, plain-text descriptions | `1` | `b29c383` | `sources/models.py` (`JobPosting`, `ParseFailure`, `ParseResult`), `sources/arbeitnow.py` (`parse_arbeitnow()`), `text.py` (`html_to_text()`: line breaks, list items and punctuation kept, original HTML stays in `raw`). Tested on a real sample in `tests/fixtures/`. `remote: true` becomes `remote`, only clear `job_types` labels set the employment type. |

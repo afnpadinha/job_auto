@@ -1,0 +1,154 @@
+from datetime import UTC, datetime
+
+import psycopg
+
+from job_scout.pipeline.save import find_or_create_company, save_failure, save_posting
+from job_scout.pipeline.trigger import start_run
+from job_scout.sources.models import JobPosting, ParseFailure
+
+
+def add_source(db: psycopg.Connection) -> tuple[int, int]:
+    """Create a source and a run for it; return (source_id, run_id)."""
+    row = db.execute(
+        "INSERT INTO sources (name, kind, method, base_url) "
+        "VALUES ('demo', 'job_board', 'api', 'https://x.test') RETURNING id"
+    ).fetchone()
+    assert row is not None
+    return row[0], start_run(db, row[0])
+
+
+def posting(url: str | None = "https://x.test/jobs/1", company: str = "Acme") -> JobPosting:
+    return JobPosting(
+        company_name=company,
+        title="Python Developer",
+        description="Build things.\n\nShip them.",
+        url=url,
+        location="Berlin",
+        work_mode="remote",
+        employment_type="full_time",
+        posted_at=datetime(2026, 12, 3, 8, 0, tzinfo=UTC),
+        raw={"slug": "python-developer", "description": "<p>Build things.</p>"},
+    )
+
+
+def count_jobs(db: psycopg.Connection) -> int:
+    row = db.execute("SELECT count(*) FROM jobs").fetchone()
+    assert row is not None
+    return row[0]
+
+
+def count_companies(db: psycopg.Connection) -> int:
+    row = db.execute("SELECT count(*) FROM companies").fetchone()
+    assert row is not None
+    return row[0]
+
+
+def test_find_or_create_company_creates_it(db: psycopg.Connection) -> None:
+    company_id = find_or_create_company(db, "Acme")
+    row = db.execute("SELECT name FROM companies WHERE id = %s", (company_id,)).fetchone()
+    assert row == ("Acme",)
+
+
+def test_find_or_create_company_ignores_case_and_does_not_duplicate(
+    db: psycopg.Connection,
+) -> None:
+    first = find_or_create_company(db, "Acme")
+    second = find_or_create_company(db, "ACME")
+    assert first == second
+    assert count_companies(db) == 1
+
+
+def test_save_posting_stores_every_field(db: psycopg.Connection) -> None:
+    source_id, run_id = add_source(db)
+
+    assert save_posting(db, posting(), source_id, run_id) is True
+
+    row = db.execute(
+        """
+        SELECT c.name, j.source_id, j.source_run_id, j.url, j.title, j.location, j.work_mode,
+               j.employment_type, j.description, j.raw, j.posted_at, j.status,
+               j.description_hash
+        FROM jobs j JOIN companies c ON c.id = j.company_id
+        """
+    ).fetchone()
+    assert row == (
+        "Acme",
+        source_id,
+        run_id,
+        "https://x.test/jobs/1",
+        "Python Developer",
+        "Berlin",
+        "remote",
+        "full_time",
+        "Build things.\n\nShip them.",
+        {"slug": "python-developer", "description": "<p>Build things.</p>"},
+        datetime(2026, 12, 3, 8, 0, tzinfo=UTC),
+        "new",
+        None,  # the dedupe step fills this in later
+    )
+
+
+def test_save_posting_skips_a_url_that_is_already_saved(db: psycopg.Connection) -> None:
+    source_id, run_id = add_source(db)
+
+    assert save_posting(db, posting(), source_id, run_id) is True
+    assert save_posting(db, posting(), source_id, run_id) is False
+
+    assert count_jobs(db) == 1
+
+
+def test_save_posting_shares_one_company_between_jobs(db: psycopg.Connection) -> None:
+    source_id, run_id = add_source(db)
+
+    save_posting(db, posting(url="https://x.test/jobs/1"), source_id, run_id)
+    save_posting(db, posting(url="https://x.test/jobs/2", company="acme"), source_id, run_id)
+
+    assert count_jobs(db) == 2
+    assert count_companies(db) == 1
+
+
+def test_save_failure_marks_the_job_extraction_failed_and_keeps_the_raw(
+    db: psycopg.Connection,
+) -> None:
+    source_id, run_id = add_source(db)
+    raw = {"url": "https://x.test/jobs/9", "title": "No description here"}
+
+    assert save_failure(
+        db, ParseFailure(raw=raw, reason="description: Field required"), source_id, run_id
+    )
+
+    row = db.execute(
+        "SELECT status, extraction_attempts, last_error, url, title, company_id, description, raw "
+        "FROM jobs"
+    ).fetchone()
+    assert row == (
+        "extraction_failed",
+        1,
+        "description: Field required",
+        "https://x.test/jobs/9",
+        "No description here",
+        None,
+        None,
+        raw,
+    )
+
+
+def test_save_failure_skips_a_url_that_is_already_saved(db: psycopg.Connection) -> None:
+    source_id, run_id = add_source(db)
+    failure = ParseFailure(raw={"url": "https://x.test/jobs/9"}, reason="title: Field required")
+
+    assert save_failure(db, failure, source_id, run_id) is True
+    assert save_failure(db, failure, source_id, run_id) is False
+
+    assert count_jobs(db) == 1
+
+
+def test_save_failure_accepts_a_raw_item_that_is_not_an_object(db: psycopg.Connection) -> None:
+    source_id, run_id = add_source(db)
+
+    assert save_failure(
+        db, ParseFailure(raw="oops", reason="not a valid posting"), source_id, run_id
+    )
+
+    row = db.execute("SELECT url, title, raw, status FROM jobs").fetchone()
+    assert row == (None, None, "oops", "extraction_failed")

@@ -4,12 +4,12 @@ The current step, what's next and what's still open. Updated after every step. W
 
 ## Current step
 
-- Arbeitnow fetch, piece 2: the HTTP call (branch `1`, not yet committed). `sources/errors.py` has `FetchError` (an `error_type` plus a readable reason) and `RunErrorType`, moved there from `trigger.py`. `sources/http.py` has `get_json()`: one GET with a User-Agent, a 20-second timeout and redirects followed. Every failure becomes a typed `FetchError`: timeout, network, blocked (403 or 429), http_error (other 4xx or 5xx, with the status), bad_response (not JSON), other. `arbeitnow.fetch_page(client, page=1)` fetches one page (300 postings, newest first) and checks it has a `data` list. Tests use httpx's fake transport, no real network. One live call worked: 300 parsed, 0 failed, 154 kept and 146 dropped by the language gate
+- Arbeitnow fetch, piece 3a: saving to the database (branch `1`, not yet committed). `src/job_scout/pipeline/save.py`: `find_or_create_company()` (names matched ignoring case), `save_posting()` (a new `jobs` row with `raw`, status `new`, linked to the run) and `save_failure()` (an `extraction_failed` row with the reason in `last_error`, `extraction_attempts` 1 and the original data in `raw`). Duplicates are stopped by the database itself (`ON CONFLICT` on the unique company name and unique job URL), not by a check first. Each returns whether it inserted. None commit. 8 tests in `tests/pipeline/test_save.py`; passed on a scratch Postgres 16, not yet on Docker. `description_hash` is left empty for the dedupe step
 - Decided: fetch only the first page per run for now (the API says it updates hourly and asks not to abuse it), add paging later if jobs are missed
 
 ## Next
 
-1. Piece 3 of the Arbeitnow fetch step: the step that joins `start_run`, fetch, parse, the language gate, save to `jobs`, `finish_run`. Rules for it:
+1. Piece 3b of the Arbeitnow fetch step: the step that joins `start_run`, `fetch_page`, `parse_arbeitnow`, the language gate, the save functions and `finish_run`. Rules for it:
    - `source_runs.failed` = postings in that run that could not be read. `source_runs.error` = the whole run failed, with its `error_type`.
    - always log **why**: `error` gets the specific reason, never just "failed". A posting that can't be read gets its reason in `jobs.last_error`
    - postings dropped by the language gate count in `found`, not in `new`
