@@ -1,0 +1,16 @@
+# Secrets reach the container at run time through env_file, never inside the image.
+.env
+.env.*
+!.env.example
+
+.git
+.github
+.claude
+.venv
+.pytest_cache
+.ruff_cache
+__pycache__
+codex
+docs
+tests
+notes.txt

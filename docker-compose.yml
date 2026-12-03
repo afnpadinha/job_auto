@@ -16,5 +16,23 @@ services:
       timeout: 3s
       retries: 10
 
+  worker:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Inside Docker the database is `db:5432`, not the localhost port in .env. The values
+      # come from the same .env the db service reads; compose fills them in.
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      # Read-only: the worker reads the file at the start of every cycle, so an edit on your
+      # machine is picked up without a restart.
+      - ./sources.yaml:/app/sources.yaml:ro
+    # A cycle that is running is allowed to finish after `docker stop` (SIGTERM).
+    stop_grace_period: 60s
+
 volumes:
   pgdata:
