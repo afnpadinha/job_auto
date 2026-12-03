@@ -4,6 +4,7 @@ Finished steps, newest first. A step moves here from `on_going.md` once we move 
 
 | Step | Branch | Commit | What was built |
 |---|---|---|---|
+| Error types on runs | `0` | `74c8606` | Enum `run_error_type` (http_error, blocked, timeout, network, bad_response, other) and `source_runs.error_type`, required together with `error`. `finish_run()` takes `error_type`. Updated `schema.sql` and `database.md`. Verified on Docker (28 tests pass). |
 | Pipeline step 0, Trigger | `0` | `dea0ad9` | `src/job_scout/pipeline/trigger.py`: `due_sources()` reads `source_health WHERE is_due`, `start_run()` opens a `source_runs` row, `finish_run()` records counts or an error. None commit. 6 tests in `tests/pipeline/test_trigger.py`. Verified on Docker (26 tests pass). Added `docs/regist.md`. |
 | `source_health` view | `0` | `a7751b7` | View with last run, last success, consecutive failures and `is_due` (ignores inactive and `paste` sources). 7 tests in `tests/db/test_source_health.py`. Updated `view.md` and `database.md`. |
 | `sources.yaml` and sync | `setup` | `5294361` | `sources.yaml` (arbeitnow, himalayas, linkedin, eu_startups, manual). `src/job_scout/sources/sync.py`: `load_sources()` validates the YAML, `sync_sources()` upserts by name, never deletes, never re-activates a source switched off in the DB. Added `pyyaml`. Verified on Docker. |

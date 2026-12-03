@@ -1,0 +1,126 @@
+import copy
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from job_scout.sources.arbeitnow import parse_arbeitnow
+
+SAMPLE_FILE = Path(__file__).parent.parent / "fixtures" / "arbeitnow_sample.json"
+
+
+@pytest.fixture
+def payload() -> dict[str, Any]:
+    return json.loads(SAMPLE_FILE.read_text())
+
+
+def test_parses_every_posting_in_the_sample(payload: dict[str, Any]) -> None:
+    result = parse_arbeitnow(payload)
+    assert len(result.postings) == len(payload["data"])
+    assert result.failures == []
+
+
+def test_maps_the_basic_fields(payload: dict[str, Any]) -> None:
+    first = parse_arbeitnow(payload).postings[0]
+    item = payload["data"][0]
+    assert first.company_name == item["company_name"]
+    assert first.title == item["title"]
+    assert first.url == item["url"]
+    assert first.location == "Bad Homburg"
+    assert first.posted_at == datetime.fromtimestamp(item["created_at"], tz=UTC)
+
+
+def test_description_is_plain_text_with_line_breaks_and_punctuation(
+    payload: dict[str, Any],
+) -> None:
+    first = parse_arbeitnow(payload).postings[0]
+    assert first.description.startswith("Deine Aufgaben\n\nDu begeisterst dich für die")
+    assert "," in first.description
+    assert "." in first.description
+
+
+def test_no_description_contains_html_tags(payload: dict[str, Any]) -> None:
+    for posting in parse_arbeitnow(payload).postings:
+        assert "<" not in posting.description
+
+
+def test_keeps_the_original_payload_with_its_html(payload: dict[str, Any]) -> None:
+    first = parse_arbeitnow(payload).postings[0]
+    assert first.raw == payload["data"][0]
+    assert first.raw["description"].startswith("<h2>Deine Aufgaben</h2>")
+
+
+def test_remote_true_becomes_remote_and_false_stays_unknown(payload: dict[str, Any]) -> None:
+    postings = parse_arbeitnow(payload).postings
+    remote = [p for p, item in zip(postings, payload["data"], strict=True) if item["remote"]]
+    not_remote = [
+        p for p, item in zip(postings, payload["data"], strict=True) if not item["remote"]
+    ]
+    assert remote
+    assert {p.work_mode for p in remote} == {"remote"}
+    assert {p.work_mode for p in not_remote} == {None}
+
+
+def test_empty_location_becomes_none(payload: dict[str, Any]) -> None:
+    postings = parse_arbeitnow(payload).postings
+    empty = [p for p, item in zip(postings, payload["data"], strict=True) if not item["location"]]
+    assert empty
+    assert {p.location for p in empty} == {None}
+
+
+@pytest.mark.parametrize(
+    ("job_types", "expected"),
+    [
+        (["Full Time"], "full_time"),
+        (["Part Time"], "part_time"),
+        (["Praktikum", "internship", "hilfstätigkeit / student"], "internship"),
+        (["Werkstudent"], "working_student"),
+        (["Freelancer"], "freelance"),
+        (["Unbefristeter arbeitsvertrag", "berufserfahren"], None),  # contract and seniority only
+        (["Full Time", "Part Time"], None),  # labels disagree
+        ([], None),
+    ],
+)
+def test_employment_type_from_job_types(
+    payload: dict[str, Any], job_types: list[str], expected: str | None
+) -> None:
+    payload["data"] = [{**payload["data"][0], "job_types": job_types}]
+    assert parse_arbeitnow(payload).postings[0].employment_type == expected
+
+
+@pytest.mark.parametrize("missing", ["title", "company_name", "description"])
+def test_a_posting_without_a_required_field_is_a_failure_with_a_reason(
+    payload: dict[str, Any], missing: str
+) -> None:
+    broken = copy.deepcopy(payload["data"][0])
+    del broken[missing]
+    payload["data"] = [payload["data"][1], broken]
+
+    result = parse_arbeitnow(payload)
+
+    assert len(result.postings) == 1
+    [failure] = result.failures
+    assert failure.raw == broken
+    assert missing in failure.reason
+
+
+def test_blank_title_is_a_failure(payload: dict[str, Any]) -> None:
+    payload["data"] = [{**payload["data"][0], "title": "   "}]
+    result = parse_arbeitnow(payload)
+    assert result.postings == []
+    assert len(result.failures) == 1
+
+
+def test_an_item_that_is_not_an_object_is_a_failure(payload: dict[str, Any]) -> None:
+    payload["data"] = ["not a posting"]
+    result = parse_arbeitnow(payload)
+    assert result.postings == []
+    assert result.failures[0].raw == "not a posting"
+
+
+@pytest.mark.parametrize("bad", [{}, {"data": None}, {"data": "oops"}])
+def test_a_response_without_a_data_list_raises(bad: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="no 'data' list"):
+        parse_arbeitnow(bad)
