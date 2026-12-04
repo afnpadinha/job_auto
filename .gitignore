@@ -35,3 +35,7 @@ scripts/watch_board.py
 tests/test_watch_board.py
 .agents/
 codex/
+
+# Afonso's private status maps
+docs/pipeline-map.html
+docs/schema-map.html
