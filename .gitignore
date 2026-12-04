@@ -23,3 +23,15 @@ output/
 
 #Notes
 notes.txt
+# Experiments: rows and results come from private alert emails or from other sites' postings,
+# and site_status.py lists companies from those emails
+experiments/out/
+experiments/*.csv
+experiments/site_status.py
+
+# Working notes between Afonso and the agents
+docs/board.md
+scripts/watch_board.py
+tests/test_watch_board.py
+.agents/
+codex/
