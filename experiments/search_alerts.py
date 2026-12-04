@@ -201,15 +201,65 @@ def judge(marked: list[tuple[Hit, str, bool]]) -> tuple[str, str]:
     return "none", ""
 
 
+@dataclass(frozen=True)
+class Outcome:
+    """One search for one row: every result marked, the verdict on the best one, the cost."""
+
+    marked: list[tuple[Hit, str, bool]]  # each hit with its tag and whether its title matched
+    verdict: str
+    url: str
+    tokens: int
+
+
+def payload_a(row: AlertRow) -> dict[str, Any]:
+    """Search A: the alert's words, with job boards and aggregators left out."""
+    return build_payload(build_query(row), exclude=BOARD_DOMAINS)
+
+
 def _searches(row: AlertRow, *, with_b: bool) -> dict[str, dict[str, Any]]:
-    query = build_query(row)
-    searches = {"A: boards left out": build_payload(query, exclude=BOARD_DOMAINS)}
+    searches = {"A: boards left out": payload_a(row)}
     if with_b:
-        searches["B: recruiting platforms only"] = build_payload(query, include=ATS_DOMAINS)
+        searches["B: recruiting platforms only"] = build_payload(
+            build_query(row), include=ATS_DOMAINS
+        )
     return searches
 
 
-def _write_csv(path: Path, records: list[list[str]]) -> None:
+def run_search(
+    client: httpx.Client, api_key: str, row: AlertRow, payload: dict[str, Any]
+) -> Outcome:
+    """Run one search for one row and judge its results.
+
+    Raises:
+        HttpError: As `search` does.
+    """
+    result = search(client, api_key, payload)
+    marked = [
+        (hit, tag_hit(hit, row.company), title_matches(row.title, hit.title)) for hit in result.hits
+    ]
+    verdict, url = judge(marked)
+    return Outcome(marked, verdict, url, result.tokens)
+
+
+def result_records(row: AlertRow, label: str, outcome: Outcome) -> list[list[str]]:
+    """One CSV record per result of a search, in the columns `write_results` writes."""
+    return [
+        [
+            row.linkedin_job_id,
+            label[0],
+            str(rank),
+            tag,
+            "yes" if matched else "no",
+            hit.domain,
+            hit.title,
+            hit.url,
+        ]
+        for rank, (hit, tag, matched) in enumerate(outcome.marked, 1)
+    ]
+
+
+def write_results(path: Path, records: list[list[str]]) -> None:
+    """Write the result records, with a header row."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
@@ -242,7 +292,7 @@ def main() -> int:
         for number, row in enumerate(rows, 1):
             for label, payload in _searches(row, with_b=args.with_b).items():
                 try:
-                    result = search(client, api_key, payload)
+                    outcome = run_search(client, api_key, row, payload)
                 except HttpError as error:
                     if error.status == 429:  # a limit was hit: more calls would only fail
                         logger.error("Limit reached (429), stopping. %s", error.reason)
@@ -250,31 +300,17 @@ def main() -> int:
                         break
                     logger.warning("%s failed: %s", label, error.reason)
                     continue
-                tokens += result.tokens
-                marked = [
-                    (hit, tag_hit(hit, row.company), title_matches(row.title, hit.title))
-                    for hit in result.hits
-                ]
-                for rank, (hit, tag, matched) in enumerate(marked, 1):
-                    records.append(
-                        [
-                            row.linkedin_job_id,
-                            label[0],
-                            str(rank),
-                            tag,
-                            "yes" if matched else "no",
-                            hit.domain,
-                            hit.title,
-                            hit.url,
-                        ]
-                    )
-                verdict, url = judge(marked)
-                verdicts[(label[0], verdict)] += 1
-                print(f"[{number}/{len(rows)}] {label[0]} {verdict:12} {row.company[:30]:30} {url}")
+                tokens += outcome.tokens
+                records += result_records(row, label, outcome)
+                verdicts[(label[0], outcome.verdict)] += 1
+                print(
+                    f"[{number}/{len(rows)}] {label[0]} {outcome.verdict:12} "
+                    f"{row.company[:30]:30} {outcome.url}"
+                )
             if exit_code:
                 break
 
-    _write_csv(args.out, records)
+    write_results(args.out, records)
     print("\nHow the best result of each search was judged:")
     for (label, verdict), count in sorted(verdicts.items()):
         print(f"  search {label}: {verdict:12} {count}")
