@@ -27,6 +27,11 @@ Fetcher = Callable[[psycopg.Connection, httpx.Client, int, str], FetchOutcome | 
 # One entry per parser, keyed by `sources.name`. A due source without an entry is skipped.
 FETCHERS: dict[str, Fetcher] = {"arbeitnow": fetch_arbeitnow}
 
+# The `sources.method` each parser speaks. A source whose row says something else (someone
+# edited sources.yaml) is skipped with a warning, instead of quietly running a parser that no
+# longer matches. Keep it in step with FETCHERS: a test checks they list the same names.
+METHODS: dict[str, str] = {"arbeitnow": "api"}
+
 # Few, because every source is a different website and the work is mostly waiting for them.
 MAX_WORKERS = 4
 
@@ -66,6 +71,7 @@ def run_cycle(
     client: httpx.Client,
     fetchers: Mapping[str, Fetcher] = FETCHERS,
     max_workers: int = MAX_WORKERS,
+    methods: Mapping[str, str] = METHODS,
 ) -> CycleReport:
     """Fetch every source that is due, a few at a time.
 
@@ -74,6 +80,8 @@ def run_cycle(
         client: The HTTP client shared by all fetches (httpx clients are thread safe).
         fetchers: The fetch step of each source, by source name.
         max_workers: The most sources fetched at the same time.
+        methods: The `sources.method` each parser speaks, by source name. A parser with no
+            entry is not checked (tests use that for their fakes).
 
     Returns:
         The report of the cycle. A source that raised is in `results` with its `error`.
@@ -84,11 +92,22 @@ def run_cycle(
     if abandoned:
         logger.warning("Closed %d abandoned run(s)", abandoned)
 
-    skipped = [source.name for source in due if source.name not in fetchers]
-    for name in skipped:
-        logger.warning("Source %s is due but has no parser, skipping it", name)
-
-    to_fetch = [source for source in due if source.name in fetchers]
+    skipped: list[str] = []
+    to_fetch: list[DueSource] = []
+    for source in due:
+        if source.name not in fetchers:
+            logger.warning("Source %s is due but has no parser, skipping it", source.name)
+            skipped.append(source.name)
+        elif methods.get(source.name, source.method) != source.method:
+            logger.warning(
+                "Source %s is configured as method %s but its parser speaks %s, skipping it",
+                source.name,
+                source.method,
+                methods[source.name],
+            )
+            skipped.append(source.name)
+        else:
+            to_fetch.append(source)
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = [
             pool.submit(_fetch_source, database_url, client, source, fetchers[source.name])

@@ -15,7 +15,7 @@ import pytest
 
 from job_scout.pipeline.fetch import FetchOutcome, fetch_arbeitnow
 from job_scout.pipeline.trigger import finish_run, start_run
-from job_scout.pipeline.worker import Fetcher, run_cycle
+from job_scout.pipeline.worker import FETCHERS, METHODS, Fetcher, run_cycle
 
 MakeSources = Callable[[int], list[str]]
 
@@ -177,6 +177,70 @@ def test_a_due_source_without_a_parser_is_skipped_and_not_run(
             (without_parser,),
         ).fetchone()
     assert runs == (0,)
+
+
+def runs_of(test_db_url: str, name: str) -> int:
+    with psycopg.connect(test_db_url) as conn:
+        row = conn.execute(
+            "SELECT count(*) FROM source_runs r JOIN sources s ON s.id = r.source_id "
+            "WHERE s.name = %s",
+            (name,),
+        ).fetchone()
+    assert row is not None
+    return row[0]
+
+
+def test_a_source_whose_method_is_not_the_one_its_parser_speaks_is_skipped(
+    test_db_url: str,
+    make_sources: MakeSources,
+    client: httpx.Client,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    (name,) = make_sources(1)  # the test sources are stored with method "api"
+    fetchers: dict[str, Fetcher] = {
+        name: lambda conn, client, source_id, base_url: claim_and_finish(conn, source_id)
+    }
+
+    with caplog.at_level("WARNING"):
+        report = run_cycle(test_db_url, client, fetchers, methods={name: "rss"})
+
+    assert report.skipped == [name]
+    assert report.results == []
+    assert runs_of(test_db_url, name) == 0  # not even a run was opened
+    assert "method api but its parser speaks rss" in caplog.text
+
+
+def test_a_source_whose_method_matches_its_parser_is_fetched(
+    test_db_url: str, make_sources: MakeSources, client: httpx.Client
+) -> None:
+    (name,) = make_sources(1)
+    fetchers: dict[str, Fetcher] = {
+        name: lambda conn, client, source_id, base_url: claim_and_finish(conn, source_id)
+    }
+
+    report = run_cycle(test_db_url, client, fetchers, methods={name: "api"})
+
+    assert report.skipped == []
+    assert [result.name for result in report.results] == [name]
+
+
+def test_the_method_guard_only_skips_the_source_that_does_not_match(
+    test_db_url: str, make_sources: MakeSources, client: httpx.Client
+) -> None:
+    good, bad = make_sources(2)
+    fetchers: dict[str, Fetcher] = {
+        good: lambda conn, client, source_id, base_url: claim_and_finish(conn, source_id),
+        bad: lambda conn, client, source_id, base_url: claim_and_finish(conn, source_id),
+    }
+
+    report = run_cycle(test_db_url, client, fetchers, methods={good: "api", bad: "email"})
+
+    assert report.skipped == [bad]
+    assert [result.name for result in report.results] == [good]
+
+
+def test_every_real_parser_declares_its_method_and_the_other_way_round() -> None:
+    assert set(FETCHERS) == set(METHODS)
 
 
 def test_a_failing_source_does_not_stop_the_others_and_its_error_is_reported(
