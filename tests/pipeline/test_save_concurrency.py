@@ -117,7 +117,7 @@ def test_a_link_that_failed_before_is_read_by_two_sources_at_once_into_one_job(
         assert sorted(results) == [False, True], f"round {round_number}"
         with psycopg.connect(test_db_url) as conn:
             [(job_id, status)] = conn.execute(
-                "SELECT id, status FROM jobs WHERE canonical_url = %s", (url,)
+                "SELECT id, status FROM jobs WHERE apply_url = %s", (url,)
             ).fetchall()
             fetched = conn.execute(
                 "SELECT job_id, extraction_status, extraction_attempts "
@@ -147,7 +147,7 @@ def test_two_sources_saving_the_same_posting_at_once_share_one_job_and_one_fetch
         assert sorted(results) == [False, True], f"round {round_number}"
         with psycopg.connect(test_db_url) as conn:
             [(job_id,)] = conn.execute(
-                "SELECT id FROM jobs WHERE canonical_url = %s", (url,)
+                "SELECT id FROM jobs WHERE apply_url = %s", (url,)
             ).fetchall()
             fetched = conn.execute(
                 "SELECT job_id, extraction_status FROM job_fetches WHERE url = %s", (url,)

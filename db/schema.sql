@@ -216,7 +216,7 @@ CREATE UNIQUE INDEX source_runs_one_open_uq ON source_runs (source_id) WHERE fin
 CREATE TABLE jobs (
   id               bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   company_id       bigint NOT NULL REFERENCES companies(id),
-  canonical_url    text UNIQUE,                  -- the company's own page when we found it, else the first board's page; null only for pasted text without a link
+  apply_url        text UNIQUE,                  -- the link you apply with: the first board's page at first, replaced by the company's own page once we find it; null only for pasted text without a link
   title            text NOT NULL,
   location         text,
   work_mode        work_mode,

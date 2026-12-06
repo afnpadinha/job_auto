@@ -106,7 +106,7 @@ The agent connects to `imap.mail.me.com:993` and only ever opens that one folder
 | api / ats | fields map straight onto the job. The description is converted from HTML to **plain text** (line breaks, list items and punctuation kept); the original HTML stays in `raw` |
 | email | title, company, location and link come from the email. The full description is fetched from the company's ATS or careers page. If none is found, the email snippet is used and the job is marked partial |
 | Messy text | hours, work mode and contract type are read by the LLM |
-| Writes | `jobs` (company, `canonical_url`, title, location, work mode, contract type, description and its `description_hash`, `posted_at`), unless the posting is a job we already have (step 3), and the staging rows described in step 1. The raw payload lives in `job_fetches`, not in `jobs` |
+| Writes | `jobs` (company, `apply_url`, title, location, work mode, contract type, description and its `description_hash`, `posted_at`), unless the posting is a job we already have (step 3), and the staging rows described in step 1. The raw payload lives in `job_fetches`, not in `jobs` |
 | On failure | **no job is created.** The posting is staged in `job_fetches` as `failed`, with the reason in `last_error` and `extraction_attempts` + 1 each time the same link fails again; it is retried when a later run fetches it again. When the same link later arrives readable, it becomes a normal new job and its `job_fetches` row turns `done` (the failed tries stay counted). A job that already exists is never overwritten. The database decides the winner if two workers save the same link at once |
 
 The minimum to count as a job is company, title and description (a `needs_text` job may lack the description). The database rejects anything less. There is no "failed" job status: a posting that cannot be read is only a `failed` row in `job_fetches`.
@@ -116,7 +116,7 @@ The minimum to count as a job is company, title and description (a `needs_text` 
 |---|---|
 | Who | code, inside `save_posting`: there is no separate step or sweep |
 | When | as each posting is saved, so a duplicate never becomes a row and nothing is left to dedupe later |
-| Rule | **exact matches only, for now.** A posting is a job we already have when its link is already a job's `canonical_url`, or when a job of the **same company** has the same `description_hash` (case, punctuation and spacing ignored) at the same place (compared without case or edge spaces; a missing place counts as empty) |
+| Rule | **exact matches only, for now.** A posting is a job we already have when its link is already a job's `apply_url`, or when a job of the **same company** has the same `description_hash` (case, punctuation and spacing ignored) at the same place (compared without case or edge spaces; a missing place counts as empty) |
 | How | the database decides, not a check followed by an insert: `save_posting` inserts with `ON CONFLICT DO NOTHING` against the unique link and the unique index `jobs_same_text_uq`, and if nothing was inserted it looks up the job that won. Two workers saving the same job at once give one job |
 | Writes | nothing new on the loser: no job row, but its `job_fetches` row is linked to the existing job and its `job_listings` row says which source showed it (this is "also on"). An existing job is never edited by a later posting |
 | Result | **duplicates stop here.** One job, with a listing per source |
@@ -193,7 +193,7 @@ For a job you found yourself. It gets the same treatment as everything else.
 **Differences from scouted jobs**
 - **Processed on paste:** it runs through the steps as soon as you paste it, never on a schedule, so the `manual` source is skipped by the trigger (step 0).
 - **Already in the database:** the save finds the existing job and shows it, with your decision if you made one.
-- **No link:** `canonical_url` stays empty, and the job is recognised by its description hash, company and place.
+- **No link:** `apply_url` stays empty, and the job is recognised by its description hash, company and place.
 - **Stronger learning signal:** a pasted job you say yes to that the classifier scored low is a clear miss. It counts as a false negative for the active prompt and goes to the learner as evidence.
 
 ---

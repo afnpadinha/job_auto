@@ -95,9 +95,9 @@ def add_run(db: psycopg.Connection, source_id: int, *, finished: bool = False) -
 
 
 JOB_SQL = """
-    INSERT INTO jobs (company_id, canonical_url, title, description, description_hash, location,
+    INSERT INTO jobs (company_id, apply_url, title, description, description_hash, location,
                       status, hours_min, hours_max, work_mode, employment_type)
-    VALUES (%(company_id)s, %(canonical_url)s, %(title)s, %(description)s, %(description_hash)s,
+    VALUES (%(company_id)s, %(apply_url)s, %(title)s, %(description)s, %(description_hash)s,
             %(location)s, %(status)s, %(hours_min)s, %(hours_max)s, %(work_mode)s,
             %(employment_type)s)
     RETURNING id
@@ -112,7 +112,7 @@ def job_values(db: psycopg.Connection, **changes: Any) -> dict[str, Any]:
     """
     base: dict[str, Any] = {
         "company_id": add_company(db),
-        "canonical_url": f"https://x.test/{uuid4().hex}",
+        "apply_url": f"https://x.test/{uuid4().hex}",
         "title": "Python Developer",
         "description": "Build things.",
         "location": None,
@@ -363,18 +363,18 @@ def test_a_job_needs_a_company_that_exists(db: psycopg.Connection) -> None:
 
 
 def test_job_urls_are_unique(db: psycopg.Connection) -> None:
-    add_job(db, canonical_url="https://x.test/jobs/1")
+    add_job(db, apply_url="https://x.test/jobs/1")
     rejects(
         db,
         errors.UniqueViolation,
         JOB_SQL,
-        job_values(db, canonical_url="https://x.test/jobs/1"),
+        job_values(db, apply_url="https://x.test/jobs/1"),
     )
 
 
 def test_several_jobs_without_a_url_are_accepted(db: psycopg.Connection) -> None:
-    add_job(db, canonical_url=None)
-    add_job(db, canonical_url=None)
+    add_job(db, apply_url=None)
+    add_job(db, apply_url=None)
 
 
 @pytest.mark.parametrize(

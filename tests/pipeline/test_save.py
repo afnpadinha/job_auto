@@ -70,7 +70,7 @@ def test_save_posting_stores_every_field(db: psycopg.Connection) -> None:
 
     row = db.execute(
         """
-        SELECT c.name, j.canonical_url, j.title, j.location, j.work_mode, j.employment_type,
+        SELECT c.name, j.apply_url, j.title, j.location, j.work_mode, j.employment_type,
                j.description, j.description_hash, j.posted_at, j.status
         FROM jobs j JOIN companies c ON c.id = j.company_id
         """
@@ -112,14 +112,14 @@ def test_save_posting_shares_one_company_between_jobs(db: psycopg.Connection) ->
     assert count_companies(db) == 1
 
 
-def test_a_new_posting_without_a_link_is_saved_with_no_canonical_url(
+def test_a_new_posting_without_a_link_is_saved_with_no_apply_url(
     db: psycopg.Connection,
 ) -> None:
     source_id, run_id = add_source(db)
 
     assert save_posting(db, posting(url=None), source_id, run_id) is True
 
-    assert db.execute("SELECT canonical_url FROM jobs").fetchall() == [(None,)]
+    assert db.execute("SELECT apply_url FROM jobs").fetchall() == [(None,)]
 
 
 def test_a_job_that_moved_on_is_never_overwritten_by_a_later_posting(
@@ -128,9 +128,7 @@ def test_a_job_that_moved_on_is_never_overwritten_by_a_later_posting(
     source_id, run_id = add_source(db)
     url = "https://x.test/jobs/1"
     save_posting(db, posting(url=url), source_id, run_id)
-    db.execute(
-        "UPDATE jobs SET status = 'applied', title = 'My edit' WHERE canonical_url = %s", (url,)
-    )
+    db.execute("UPDATE jobs SET status = 'applied', title = 'My edit' WHERE apply_url = %s", (url,))
 
     assert save_posting(db, posting(url=url), source_id, run_id) is False
 
@@ -161,7 +159,7 @@ def fetches(db: psycopg.Connection) -> list[tuple]:
 
 
 def job_id_of(db: psycopg.Connection, url: str) -> int:
-    row = db.execute("SELECT id FROM jobs WHERE canonical_url = %s", (url,)).fetchone()
+    row = db.execute("SELECT id FROM jobs WHERE apply_url = %s", (url,)).fetchone()
     assert row is not None
     return row[0]
 

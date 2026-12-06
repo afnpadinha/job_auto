@@ -35,7 +35,7 @@ def _existing_job_id(
     """
     row = None
     if url is not None:
-        row = conn.execute("SELECT id FROM jobs WHERE canonical_url = %s", (url,)).fetchone()
+        row = conn.execute("SELECT id FROM jobs WHERE apply_url = %s", (url,)).fetchone()
     if row is None:
         row = conn.execute(
             """
@@ -154,7 +154,7 @@ def save_posting(
     text_hash = description_hash(posting.description)
     row = conn.execute(
         """
-        INSERT INTO jobs (company_id, canonical_url, title, location, work_mode,
+        INSERT INTO jobs (company_id, apply_url, title, location, work_mode,
                           employment_type, description, description_hash, posted_at)
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT DO NOTHING

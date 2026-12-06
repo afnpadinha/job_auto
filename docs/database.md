@@ -93,7 +93,7 @@ erDiagram
   JOBS {
     int id PK
     int company_id FK
-    text canonical_url UK
+    text apply_url UK
     text title
     text location
     work_mode work_mode
@@ -481,7 +481,7 @@ One row per **job**. The same job seen on two boards, or on a board and on the c
 |---|---|---|---|
 | id | bigint | PK | |
 | company_id | bigint | NN, FK → companies | |
-| canonical_url | text | UQ | the job's link: the **company's own page** whenever we could find it, else the page on the first board that showed it; null only for pasted text without a link. Unique, so a job found on the company's page exists once |
+| apply_url | text | UQ | the link you **apply with**. It starts as the page on the first board that showed the job, and the **best link wins**: once we find the company's own page (or its job system), that page replaces it. Null only for pasted text without a link. Unique, so a job found on the company's page exists once. The board links that were replaced are not lost: they stay in `job_fetches.url` and `job_listings.listing_url` |
 | title | text | NN | |
 | location | text | | |
 | work_mode | work_mode | | |
@@ -497,7 +497,7 @@ One row per **job**. The same job seen on two boards, or on a board and on the c
 - **Checks:** a job needs its `description`, except when `status = needs_text`. The hash and the description are both present or both missing.
 - A job that has fetches cannot be deleted (`job_fetches.job_id` has no cascade). Its listings go with it.
 
-**The same job twice.** A unique index on `(company_id, description_hash, lower(btrim(coalesce(location, ''))))` makes the database refuse a second row with the same text at the same company and place. A job is also unique by `canonical_url`. `save_posting` does not check first and then insert: it inserts with `ON CONFLICT DO NOTHING`, so two workers can never both add the same job, and the loser attaches its posting to the job that won. Rules of this exact match:
+**The same job twice.** A unique index on `(company_id, description_hash, lower(btrim(coalesce(location, ''))))` makes the database refuse a second row with the same text at the same company and place. A job is also unique by `apply_url`. `save_posting` does not check first and then insert: it inserts with `ON CONFLICT DO NOTHING`, so two workers can never both add the same job, and the loser attaches its posting to the job that won. Rules of this exact match:
 - The text is compared as the hash, so case, punctuation and spacing do not make a different job.
 - The place is compared without case and edge spaces, and a missing place counts as an empty one. "Berlin" and "Berlin, Germany" are **different** places here: when unsure, keep two jobs.
 - A job with no text yet (`needs_text`, null hash) is never compared.

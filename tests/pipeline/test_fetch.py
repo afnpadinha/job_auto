@@ -158,7 +158,7 @@ def test_a_fetch_lists_each_job_on_its_source_with_the_boards_link(
 
     listed = rows(
         test_db_url,
-        "SELECT l.listing_url, j.canonical_url FROM job_listings l JOIN jobs j ON j.id = l.job_id "
+        "SELECT l.listing_url, j.apply_url FROM job_listings l JOIN jobs j ON j.id = l.job_id "
         "WHERE l.source_id = %s",
         (source_id,),
     )
@@ -178,9 +178,9 @@ def test_a_fetch_saves_the_postings_and_closes_the_run(test_db_url: str, source_
     assert run_row(test_db_url, outcome.run_id) == (True, 3, 3, 0, None, None)
     saved = rows(
         test_db_url,
-        "SELECT j.canonical_url, f.source_run_id, j.status FROM jobs j "
+        "SELECT j.apply_url, f.source_run_id, j.status FROM jobs j "
         "JOIN job_fetches f ON f.job_id = j.id JOIN job_listings l ON l.job_id = j.id "
-        "WHERE l.source_id = %s ORDER BY j.canonical_url",
+        "WHERE l.source_id = %s ORDER BY j.apply_url",
         (source_id,),
     )
     assert saved == [(i["url"], outcome.run_id, "new") for i in items]
@@ -250,8 +250,8 @@ def test_postings_that_are_not_english_or_not_readable_are_handled(
     assert run_row(test_db_url, outcome.run_id) == (True, 4, 2, 1, None, None)
     saved = rows(
         test_db_url,
-        "SELECT j.canonical_url, j.status FROM jobs j JOIN job_listings l ON l.job_id = j.id "
-        "WHERE l.source_id = %s ORDER BY j.canonical_url",
+        "SELECT j.apply_url, j.status FROM jobs j JOIN job_listings l ON l.job_id = j.id "
+        "WHERE l.source_id = %s ORDER BY j.apply_url",
         (source_id,),
     )
     assert saved == [
