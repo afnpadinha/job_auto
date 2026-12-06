@@ -112,7 +112,7 @@ def _fetch_and_save(
         for failure in parsed.failures:
             try:
                 with conn.transaction():
-                    save_failure(conn, failure, source_id, run_id)
+                    save_failure(conn, failure, run_id)
             except psycopg.DataError as error:
                 logger.warning("Could not store unreadable posting: %s", error)
         finish_run(conn, run_id, found=found, new=new, failed=failed)

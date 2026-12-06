@@ -93,10 +93,7 @@ erDiagram
   JOBS {
     int id PK
     int company_id FK
-    int source_id FK
-    int source_run_id FK
-    text url UK
-    jsonb source_urls
+    text canonical_url UK
     text title
     text location
     work_mode work_mode
@@ -105,12 +102,10 @@ erDiagram
     int hours_max
     text description
     text description_hash
-    int duplicate_of FK
-    jsonb raw
     timestamptz posted_at
     job_status status
-    int extraction_attempts
-    text last_error
+    timestamptz created_at
+    timestamptz updated_at
   }
   JOB_FETCHES {
     int id PK
@@ -295,7 +290,7 @@ Fixed lists. Postgres rejects any value not listed. Add a value with `ALTER TYPE
 |---|---|---|
 | `work_mode` | onsite, hybrid, remote | jobs, work_experiences |
 | `employment_type` | full_time, part_time, internship, working_student, freelance | jobs, work_experiences |
-| `job_status` | needs_text, new, extraction_failed, classified, reviewed, applied, archived | jobs |
+| `job_status` | needs_text, new, classified, reviewed, applied, archived | jobs |
 | `decision` | yes, no | decisions |
 | `importance` | required, nice_to_have | job_skills |
 | `application_status` | applied, interview, offer, rejected, ghosted | applications |
@@ -480,49 +475,39 @@ A source can have only **one unfinished run** (`finished_at` empty) at a time: a
 **Used for:** scheduling (last run vs `fetch_every`), health ("3 failed runs in a row") and tracing which run found a job. The view `source_health` computes both; see `view.md`.
 
 ### `jobs`
-One row per posting found.
+One row per **job**. The same job seen on two boards, or on a board and on the company's own page, is one row. Where it was shown is in `job_listings`, and what we fetched is in `job_fetches`, so this table holds only the job itself.
 
 | Column | Type | Constraints | Meaning |
 |---|---|---|---|
 | id | bigint | PK | |
-| company_id | bigint | FK → companies | |
-| source_id | bigint | NN, FK → sources | where it was found |
-| source_run_id | bigint | | which run found it; null if added by hand |
-| url | text | UQ | the job's canonical link: the **company's own page** whenever we could find it, else the page on the board; null only for pasted text without a link. Unique, so a job found on the company's page exists once |
-| source_urls | jsonb | NN, default `{}`, object of text values | the link to this job on each source that found it, keyed by `sources.name`: `{"arbeitnow": "https://...", "himalayas": "https://..."}`. Remembers what we have already seen when `url` is the company's page, and feeds "also on" |
-| title | text | | |
+| company_id | bigint | NN, FK → companies | |
+| canonical_url | text | UQ | the job's link: the **company's own page** whenever we could find it, else the page on the first board that showed it; null only for pasted text without a link. Unique, so a job found on the company's page exists once |
+| title | text | NN | |
 | location | text | | |
 | work_mode | work_mode | | |
 | employment_type | employment_type | | |
 | hours_min, hours_max | smallint | 1-80, min ≤ max | weekly hours range; null if not stated |
-| description | text | trigram index | plain text with line breaks; any HTML is converted before saving, and the original stays in `raw` |
-| description_hash | text | indexed with company_id | hash of the cleaned description |
-| duplicate_of | bigint | FK → jobs, ≠ id | null = original; else the first job seen |
-| raw | jsonb | | original payload or `{"html": ...}`, saved before parsing |
+| description | text | trigram index | plain text with line breaks; any HTML is converted before saving, and the original stays in `job_fetches.raw`. Null only while `status = needs_text` |
+| description_hash | text | | hash of the cleaned description (lowercase, punctuation and extra spaces removed). Present exactly when `description` is |
 | posted_at | timestamptz | | |
-| fetched_at | timestamptz | NN | |
 | status | job_status | NN, default new | pipeline position |
-| extraction_attempts | smallint | NN, default 0 | retry counter |
-| last_error | text | | |
+| created_at | timestamptz | NN, default now | |
+| updated_at | timestamptz | NN, default now | set by a trigger on every update |
 
-- **Check:** unless `status = extraction_failed`, the job must have `company_id` and `title`, and a `description` too, except when `status = needs_text`.
-- **FK** `(source_run_id, source_id)` → `source_runs(id, source_id)`: a job can't claim a run from a different source.
+- **Checks:** a job needs its `description`, except when `status = needs_text`. The hash and the description are both present or both missing.
+- A job that has fetches cannot be deleted (`job_fetches.job_id` has no cascade). Its listings go with it.
 
-**One entry per job.** The goal is one row per job. Whenever we can reach the company's own page for a posting, that page becomes `url`, and the unique index stops a second row for the same job, whichever board it came from. Duplicate detection below is the fallback for postings we cannot trace to the company's page (the company only posts on the board, or its site is out of reach).
+**The same job twice.** A unique index on `(company_id, description_hash, lower(btrim(coalesce(location, ''))))` makes the database refuse a second row with the same text at the same company and place. A job is also unique by `canonical_url`. `save_posting` does not check first and then insert: it inserts with `ON CONFLICT DO NOTHING`, so two workers can never both add the same job, and the loser attaches its posting to the job that won. Rules of this exact match:
+- The text is compared as the hash, so case, punctuation and spacing do not make a different job.
+- The place is compared without case and edge spaces, and a missing place counts as an empty one. "Berlin" and "Berlin, Germany" are **different** places here: when unsure, keep two jobs.
+- A job with no text yet (`needs_text`, null hash) is never compared.
+- A known link is the same job whatever the text now says, and an existing job is never edited by a later posting.
 
-**Duplicate detection** (the same posting on two boards):
-1. Only compare jobs of the same company, and only against originals that were already deduped.
-2. A location that is known on both jobs and is not the same place (one must start with the other, word for word: "Berlin" and "Berlin, Germany" match, "York" and "New York" do not) → not a duplicate. A missing location never contradicts.
-3. Same `description_hash` (lowercased, punctuation and extra spaces removed; the description is already plain text) → duplicate, whatever the date.
-4. Otherwise, `similarity(description)` from `pg_trgm` at least 0.8 **and** the same title (case, punctuation and tags such as "(m/f/d)" ignored; "Senior Python Developer" is not "Python Developer") **and** posted within 14 days of each other (`posted_at`, or `fetched_at` when the source gives no date) → duplicate. The title check stops jobs that only share company boilerplate from merging, and the location and date checks stop one template used for several real openings from merging. In testing, a board adding one "Apply via..." line dropped similarity to 0.82, so the threshold starts around 0.8 and is tuned with real data.
-5. When several originals match, the most similar wins, then the lowest id.
-6. Anything undecided stays an original.
+**Not built yet: near copies.** Text similarity (`pg_trgm`, kept as an index), the same title and a close date would catch a copy with one extra line, and "Berlin" against "Berlin, Germany". The comparison functions exist in `pipeline/dedupe.py` and are tested, but nothing calls them. They come back after the main pipeline is done, when real data shows how many pairs the exact check leaves. Until then such pairs are separate jobs.
 
-A duplicate keeps its row, points to the original through `duplicate_of`, and is hidden from review. Decisions and applications go on the original.
+**Status flow:** `needs_text` → `new` → `classified` → `reviewed` → `applied` → `archived`. `needs_text` means we know the job (title, company) but not its text yet: the pipeline keeps looking for it and asks you if it can't find it. Once the text arrives the job becomes `new`. `archived` can happen at any point. A posting that could not be read is not a job at all: it is a `failed` row in `job_fetches`. The status is updated in the same transaction as the row that causes the change.
 
-**Status flow:** `needs_text` → `new` → `classified` → `reviewed` → `applied` → `archived`. `needs_text` means we know the job (title, company) but not its text yet: the pipeline keeps looking for it and asks you if it can't find it. Once the text arrives the job becomes `new`. `archived` can happen at any point. `extraction_failed` is a leftover that goes away when `job_fetches` takes over recording failures. It's updated in the same transaction as the row that causes the change.
-
-**Relationships:** belongs to one company and one source. Has many `job_skills`, `classifications`, `resumes`. Has zero or one `decisions` row and zero or one `applications` row. Can be the job a lead converted into.
+**Relationships:** belongs to one company. Has many `job_listings` (one per source and link) and many `job_fetches`. Has many `job_skills`, `classifications`, `resumes`. Has zero or one `decisions` row and zero or one `applications` row. Can be the job a lead converted into.
 
 ### `job_fetches`
 Staging: one row per **individual posting** we fetched, saved exactly as it arrived, before it is read. The job it becomes is filled in afterwards.
@@ -545,12 +530,12 @@ Staging: one row per **individual posting** we fetched, saved exactly as it arri
 - **This table is cleaned for maintenance:** every row whose `fetched_at` is more than 30 days old is deleted, whatever its `extraction_status` (`done`, `failed` or `pending`). A failed posting is therefore retried for at most 30 days after it was last fetched. The cleanup is a routine that runs by itself in the worker loop; how often is still open. What the pipeline remembers for good lives elsewhere: the job and `job_listings` (a posting whose fetch row was cleaned is still recognised by its listing).
 - Index on `(fetched_at)` where `extraction_status <> done` is the retry queue.
 - **Written by `save_posting` and `save_failure`** next to the job, in the same savepoint. A readable posting is `done` and linked to its job (`extraction_attempts` keeps the failed tries before it). An unreadable one is `failed`, linked to no job, and every failed read of the same `url` adds 1 to `extraction_attempts`; a failure never downgrades a row that is `done`. Seeing the same `url` again updates the row: the run, the raw payload and `fetched_at`. Postings and failures without a link have no `url` to match, so each one adds a row until the cleanup.
-- The old `jobs` columns (`raw`, `extraction_attempts`, `last_error`, `source_urls`) are still written too. They leave `jobs` in a later step.
+- An unreadable posting never creates a job. A posting that turns out to be a job we already have (same text, company and place) is `done` and linked to that job, so one job can have several fetches.
 
 **Relationships:** belongs to zero or one `source_runs` row and zero or one `jobs` row. A job has zero or many fetches.
 
 ### `job_listings`
-Where each source showed a job and when we saw it. Replaces `jobs.source_urls`.
+Where each source showed a job and when we saw it.
 
 | Column | Type | Constraints | Meaning |
 |---|---|---|---|
@@ -563,7 +548,7 @@ Where each source showed a job and when we saw it. Replaces `jobs.source_urls`.
 
 - **Unique** `(source_id, listing_url)`: one link is stored once per source.
 - One job can be listed on many sources. Feeds "also on".
-- **Written by `save_posting`** when a posting has a link (the old `jobs.source_urls` is still written too). Seeing the link again sets `last_seen` to the later of its old value and now, so it never falls before `first_seen` even when a slow worker's transaction started before the listing was created.
+- **Written by `save_posting`** when a posting has a link. Seeing the link again sets `last_seen` to the later of its old value and now, so it never falls before `first_seen` even when a slow worker's transaction started before the listing was created.
 
 **Relationships:** belongs to one source and one job.
 
@@ -800,7 +785,6 @@ What you actually sent, and what happened next. One per job.
 | learned_rules | classifications | 0..1 → many | `rejected_by_rule_id` |
 | learned_rules | rule_evidence | 1 → many | `rule_evidence.rule_id` |
 | decisions | rule_evidence | 1 → many | `rule_evidence.decision_id` |
-| jobs | jobs | 1 original → many duplicates | `duplicate_of` |
 | jobs | resumes | 1 → many | `resumes.job_id` |
 | resumes | resume_skills | 1 → many | `(resume_id, profile_id)` |
 | my_skills | resume_skills | 1 → many | `(profile_id, skill_id)` |
@@ -828,17 +812,20 @@ What you actually sent, and what happened next. One per job.
 ## 9. Example: which source is worth it?
 
 ```sql
-WITH g AS (SELECT j.*, coalesce(j.duplicate_of, j.id) AS root FROM jobs j),
-     n AS (SELECT root, count(DISTINCT source_id) AS n_sources FROM g GROUP BY root)
+WITH l AS (
+  SELECT job_id, source_id,
+         rank()  OVER (PARTITION BY job_id ORDER BY first_seen) AS place,    -- 1 = showed the job first
+         count(*) OVER (PARTITION BY job_id)                    AS n_sources  -- how many sources show it
+  FROM job_listings
+)
 SELECT s.name,
-       count(*)                                        AS found,       -- every posting it returned
-       count(*) FILTER (WHERE g.duplicate_of IS NULL)  AS first_seen,  -- it found the job first
-       count(*) FILTER (WHERE n.n_sources = 1)         AS exclusive,   -- no other source had it
-       count(*) FILTER (WHERE d.decision = 'yes')      AS liked        -- jobs you said yes to
-FROM g
-JOIN sources s ON s.id = g.source_id
-JOIN n USING (root)
-LEFT JOIN decisions d ON d.job_id = g.root
+       count(*)                                   AS found,       -- every job it showed
+       count(*) FILTER (WHERE l.place = 1)        AS first_seen,  -- it showed the job first
+       count(*) FILTER (WHERE l.n_sources = 1)    AS exclusive,   -- no other source had it
+       count(*) FILTER (WHERE d.decision = 'yes') AS liked        -- jobs you said yes to
+FROM l
+JOIN sources s ON s.id = l.source_id
+LEFT JOIN decisions d ON d.job_id = l.job_id
 GROUP BY s.name
 ORDER BY liked DESC, exclusive DESC;
 ```

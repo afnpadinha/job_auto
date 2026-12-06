@@ -15,12 +15,16 @@ from uuid import uuid4
 import psycopg
 import pytest
 from psycopg import errors
-from psycopg.types.json import Jsonb
 
 # ---- helpers -------------------------------------------------------------------------------
 
 
-def rejects(db: psycopg.Connection, error: type[psycopg.Error], sql: str, params: Any = ()) -> None:
+def rejects(
+    db: psycopg.Connection,
+    error: type[psycopg.Error] | tuple[type[psycopg.Error], ...],
+    sql: str,
+    params: Any = (),
+) -> None:
     """Run a statement that the database must refuse, without poisoning the transaction."""
     # A statement makes sure a transaction is open, so the block below is a savepoint and
     # the refused statement is rolled back alone instead of ending the whole test.
@@ -91,32 +95,39 @@ def add_run(db: psycopg.Connection, source_id: int, *, finished: bool = False) -
 
 
 JOB_SQL = """
-    INSERT INTO jobs (source_id, source_run_id, company_id, url, title, description, status,
-                      hours_min, hours_max, duplicate_of, work_mode, employment_type)
-    VALUES (%(source_id)s, %(source_run_id)s, %(company_id)s, %(url)s, %(title)s,
-            %(description)s, %(status)s, %(hours_min)s, %(hours_max)s, %(duplicate_of)s,
-            %(work_mode)s, %(employment_type)s)
+    INSERT INTO jobs (company_id, canonical_url, title, description, description_hash, location,
+                      status, hours_min, hours_max, work_mode, employment_type)
+    VALUES (%(company_id)s, %(canonical_url)s, %(title)s, %(description)s, %(description_hash)s,
+            %(location)s, %(status)s, %(hours_min)s, %(hours_max)s, %(work_mode)s,
+            %(employment_type)s)
     RETURNING id
 """
 
 
 def job_values(db: psycopg.Connection, **changes: Any) -> dict[str, Any]:
-    """A valid job, on a fresh source and company. Pass changes to break one rule."""
-    base = {
-        "source_id": add_source(db),
-        "source_run_id": None,
+    """A valid job, on a fresh company. Pass changes to break one rule.
+
+    The hash follows the description unless a test sets it, because the table wants them
+    together (both present or both missing).
+    """
+    base: dict[str, Any] = {
         "company_id": add_company(db),
-        "url": f"https://x.test/{uuid4().hex}",
+        "canonical_url": f"https://x.test/{uuid4().hex}",
         "title": "Python Developer",
         "description": "Build things.",
+        "location": None,
         "status": "new",
         "hours_min": None,
         "hours_max": None,
-        "duplicate_of": None,
         "work_mode": None,
         "employment_type": None,
     }
-    return base | changes
+    values = base | changes
+    if "description_hash" not in values:
+        values["description_hash"] = (
+            None if values["description"] is None else f"hash-{uuid4().hex}"
+        )
+    return values
 
 
 def add_job(db: psycopg.Connection, **changes: Any) -> int:
@@ -347,23 +358,23 @@ def test_different_sources_can_each_have_an_open_run(db: psycopg.Connection) -> 
 # ---- jobs ----------------------------------------------------------------------------------
 
 
-def test_a_job_needs_a_source(db: psycopg.Connection) -> None:
-    rejects(db, errors.NotNullViolation, JOB_SQL, job_values(db, source_id=None))
-
-
-@pytest.mark.parametrize("column", ["source_id", "company_id"])
-def test_a_job_needs_a_source_and_company_that_exist(db: psycopg.Connection, column: str) -> None:
-    rejects(db, errors.ForeignKeyViolation, JOB_SQL, job_values(db, **{column: -1}))
+def test_a_job_needs_a_company_that_exists(db: psycopg.Connection) -> None:
+    rejects(db, errors.ForeignKeyViolation, JOB_SQL, job_values(db, company_id=-1))
 
 
 def test_job_urls_are_unique(db: psycopg.Connection) -> None:
-    add_job(db, url="https://x.test/jobs/1")
-    rejects(db, errors.UniqueViolation, JOB_SQL, job_values(db, url="https://x.test/jobs/1"))
+    add_job(db, canonical_url="https://x.test/jobs/1")
+    rejects(
+        db,
+        errors.UniqueViolation,
+        JOB_SQL,
+        job_values(db, canonical_url="https://x.test/jobs/1"),
+    )
 
 
 def test_several_jobs_without_a_url_are_accepted(db: psycopg.Connection) -> None:
-    add_job(db, url=None)
-    add_job(db, url=None)
+    add_job(db, canonical_url=None)
+    add_job(db, canonical_url=None)
 
 
 @pytest.mark.parametrize(
@@ -391,97 +402,18 @@ def test_valid_job_hours_are_accepted(
     add_job(db, hours_min=hours_min, hours_max=hours_max)
 
 
-def set_source_urls(db: psycopg.Connection, job_id: int, value: Any) -> None:
-    """Try to store a value in source_urls. The value is sent as JSON, so any shape can be tried."""
-    db.execute("UPDATE jobs SET source_urls = %s WHERE id = %s", (Jsonb(value), job_id))
-
-
-def test_source_urls_start_as_an_empty_object(db: psycopg.Connection) -> None:
-    job_id = add_job(db)
-    row = db.execute("SELECT source_urls FROM jobs WHERE id = %s", (job_id,)).fetchone()
-    assert row == ({},)
-
-
-def test_source_urls_are_never_null(db: psycopg.Connection) -> None:
-    job_id = add_job(db)
-    rejects(
-        db, errors.NotNullViolation, "UPDATE jobs SET source_urls = NULL WHERE id = %s", (job_id,)
-    )
-
-
-@pytest.mark.parametrize(
-    "value",
-    [{}, {"arbeitnow": "https://x.test/a"}, {"arbeitnow": "https://x.test/a", "himalayas": "b"}],
-)
-def test_source_urls_accept_an_object_of_text_values(db: psycopg.Connection, value: Any) -> None:
-    set_source_urls(db, add_job(db), value)
-
-
-@pytest.mark.parametrize(
-    "value",
-    [[], ["https://x.test/a"], "https://x.test/a", 1, None],
-    ids=["empty list", "list", "text", "number", "json null"],
-)
-def test_source_urls_must_be_an_object(db: psycopg.Connection, value: Any) -> None:
-    job_id = add_job(db)
-    rejects(
-        db,
-        errors.CheckViolation,
-        "UPDATE jobs SET source_urls = %s WHERE id = %s",
-        (Jsonb(value), job_id),
-    )
-
-
-@pytest.mark.parametrize(
-    "value",
-    [{"a": 1}, {"a": None}, {"a": ["x"]}, {"a": {"b": "c"}}, {"a": "ok", "b": 2}],
-    ids=["number", "null", "list", "object", "one bad value"],
-)
-def test_source_urls_values_must_be_text(db: psycopg.Connection, value: Any) -> None:
-    job_id = add_job(db)
-    rejects(
-        db,
-        errors.CheckViolation,
-        "UPDATE jobs SET source_urls = %s WHERE id = %s",
-        (Jsonb(value), job_id),
-    )
-
-
-def test_a_job_cannot_be_a_duplicate_of_itself(db: psycopg.Connection) -> None:
-    job_id = add_job(db)
-    rejects(db, errors.CheckViolation, "UPDATE jobs SET duplicate_of = id WHERE id = %s", (job_id,))
-
-
-def test_a_job_can_only_duplicate_a_job_that_exists(db: psycopg.Connection) -> None:
-    rejects(db, errors.ForeignKeyViolation, JOB_SQL, job_values(db, duplicate_of=-1))
-
-
-def test_a_duplicate_points_at_the_first_job_and_forgets_it_if_that_is_deleted(
-    db: psycopg.Connection,
-) -> None:
-    original = add_job(db)
-    duplicate = add_job(db, duplicate_of=original)
-    row = db.execute("SELECT duplicate_of FROM jobs WHERE id = %s", (duplicate,)).fetchone()
-    assert row == (original,)
-
-    db.execute("DELETE FROM jobs WHERE id = %s", (original,))
-
-    row = db.execute("SELECT duplicate_of FROM jobs WHERE id = %s", (duplicate,)).fetchone()
-    assert row == (None,)
-
-
 @pytest.mark.parametrize("missing", ["company_id", "title", "description"])
 @pytest.mark.parametrize("status", ["new", "classified", "reviewed", "applied", "archived"])
 def test_a_job_that_counts_needs_a_company_title_and_description(
     db: psycopg.Connection, status: str, missing: str
 ) -> None:
-    rejects(db, errors.CheckViolation, JOB_SQL, job_values(db, status=status, **{missing: None}))
-
-
-def test_an_extraction_failed_job_may_miss_company_title_and_description(
-    db: psycopg.Connection,
-) -> None:
-    add_job(db, status="extraction_failed", company_id=None, title=None, description=None)
+    # A missing company or title is a NOT NULL error, a missing description is the CHECK.
+    rejects(
+        db,
+        (errors.NotNullViolation, errors.CheckViolation),
+        JOB_SQL,
+        job_values(db, status=status, **{missing: None}),
+    )
 
 
 def test_a_needs_text_job_may_miss_its_description(db: psycopg.Connection) -> None:
@@ -493,7 +425,19 @@ def test_a_needs_text_job_still_needs_a_company_and_title(
     db: psycopg.Connection, missing: str
 ) -> None:
     rejects(
-        db, errors.CheckViolation, JOB_SQL, job_values(db, status="needs_text", **{missing: None})
+        db,
+        errors.NotNullViolation,
+        JOB_SQL,
+        job_values(db, status="needs_text", **{missing: None}),
+    )
+
+
+def test_extraction_failed_is_no_longer_a_job_status(db: psycopg.Connection) -> None:
+    rejects(
+        db,
+        errors.InvalidTextRepresentation,
+        JOB_SQL,
+        job_values(db, status="extraction_failed"),
     )
 
 
@@ -502,26 +446,83 @@ def test_a_job_enum_column_refuses_an_unknown_value(db: psycopg.Connection, colu
     rejects(db, errors.InvalidTextRepresentation, JOB_SQL, job_values(db, **{column: "bogus"}))
 
 
-def test_a_job_run_must_belong_to_the_jobs_source(db: psycopg.Connection) -> None:
-    run_of_another_source = add_run(db, add_source(db))
+def test_a_text_and_its_hash_come_together(db: psycopg.Connection) -> None:
     rejects(
         db,
-        errors.ForeignKeyViolation,
+        errors.CheckViolation,
         JOB_SQL,
-        job_values(db, source_run_id=run_of_another_source),
+        job_values(db, description="Build things.", description_hash=None),
+    )
+    rejects(
+        db,
+        errors.CheckViolation,
+        JOB_SQL,
+        job_values(db, status="needs_text", description=None, description_hash="abc"),
     )
 
 
-def test_a_job_can_use_a_run_of_its_own_source_or_no_run(db: psycopg.Connection) -> None:
-    source_id = add_source(db)
-    add_job(db, source_id=source_id, source_run_id=add_run(db, source_id))
-    add_job(db, source_id=source_id, source_run_id=None)  # added by hand
-
-
-def test_a_new_job_has_status_new_and_no_attempts(db: psycopg.Connection) -> None:
+def test_a_new_job_has_status_new_and_both_timestamps(db: psycopg.Connection) -> None:
     row = db.execute(
-        "INSERT INTO jobs (source_id, company_id, title, description) VALUES (%s, %s, 'T', 'D') "
-        "RETURNING status, extraction_attempts, fetched_at IS NOT NULL, duplicate_of, last_error",
-        (add_source(db), add_company(db)),
+        "INSERT INTO jobs (company_id, title, description, description_hash) "
+        "VALUES (%s, 'T', 'D', 'h') "
+        "RETURNING status, created_at IS NOT NULL, updated_at IS NOT NULL",
+        (add_company(db),),
     ).fetchone()
-    assert row == ("new", 0, True, None, None)
+    assert row == ("new", True, True)
+
+
+def test_updating_a_job_moves_updated_at(db: psycopg.Connection) -> None:
+    job_id = add_job(db)
+    # now() is frozen inside one transaction, so push the old value back to see it move.
+    db.execute("UPDATE jobs SET updated_at = now() - interval '1 day' WHERE id = %s", (job_id,))
+    db.execute("UPDATE jobs SET title = 'Other' WHERE id = %s", (job_id,))
+    row = db.execute(
+        "SELECT updated_at >= now() - interval '1 minute' FROM jobs WHERE id = %s", (job_id,)
+    ).fetchone()
+    assert row == (True,)
+
+
+# ---- the same job twice ----------------------------------------------------------------------
+
+
+def same_text(db: psycopg.Connection, company_id: int, location: str | None) -> dict[str, Any]:
+    return job_values(db, company_id=company_id, description_hash="same", location=location)
+
+
+def test_the_same_text_at_the_same_company_and_place_is_refused(db: psycopg.Connection) -> None:
+    company = add_company(db)
+    add_job(db, **same_text(db, company, "Berlin"))
+    rejects(db, errors.UniqueViolation, JOB_SQL, same_text(db, company, "Berlin"))
+
+
+@pytest.mark.parametrize("other", ["berlin", "  BERLIN ", "Berlin"])
+def test_case_and_edge_spaces_of_the_place_do_not_make_a_different_job(
+    db: psycopg.Connection, other: str
+) -> None:
+    company = add_company(db)
+    add_job(db, **same_text(db, company, "Berlin"))
+    rejects(db, errors.UniqueViolation, JOB_SQL, same_text(db, company, other))
+
+
+def test_a_missing_place_counts_as_an_empty_one(db: psycopg.Connection) -> None:
+    company = add_company(db)
+    add_job(db, **same_text(db, company, None))
+    rejects(db, errors.UniqueViolation, JOB_SQL, same_text(db, company, ""))
+
+
+@pytest.mark.parametrize("other", ["Munich", "Berlin, Germany", None])
+def test_another_place_is_another_job(db: psycopg.Connection, other: str | None) -> None:
+    company = add_company(db)
+    add_job(db, **same_text(db, company, "Berlin"))
+    add_job(db, **same_text(db, company, other))
+
+
+def test_the_same_text_at_another_company_is_another_job(db: psycopg.Connection) -> None:
+    add_job(db, **same_text(db, add_company(db), "Berlin"))
+    add_job(db, **same_text(db, add_company(db), "Berlin"))
+
+
+def test_jobs_without_a_text_yet_are_never_compared(db: psycopg.Connection) -> None:
+    company = add_company(db)
+    for _ in range(2):
+        add_job(db, company_id=company, status="needs_text", description=None, location="Berlin")

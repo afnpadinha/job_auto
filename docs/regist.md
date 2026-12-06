@@ -33,3 +33,9 @@ Finished steps, newest first. A step moves here from `on_going.md` once we move 
 | Test Postgres fixture | `setup` | `edfe128` | `tests/conftest.py`: loads `db/schema.sql` into the database in `TEST_DATABASE_URL`, rolls back after each test, refuses any database not ending in `_test`. Verified on Docker. |
 | Project skeleton | `setup` | `6165ced` | `pyproject.toml` (uv, Ruff with docstring checks, pytest), `uv.lock`, `src/job_scout/` package, one smoke test. |
 | Design docs, schema, setup | `pipeline` | `6491a18` | `docs/pipeline.md`, `database.md`, `view.md`. `db/schema.sql` (23 tables, 2 views, tested on Postgres 16). `docker-compose.yml` and `.env.example`. `CLAUDE.md`, `write-code` and `commit` skills. |
+
+## 2026-12-06: schema redesign from the drawing, staging in the save path, tests in Docker
+
+- **Schema piece 1** (`feat/job-fetches-schema`, `5e17ecd`): new tables `job_fetches` (staging, one row per posting link, raw payload and extraction status) and `job_listings` (one row per source and link, `first_seen`, `last_seen`), new enum `extraction_status`, `needs_text` added to `job_status`, `size_band` renamed `company_size`. Decided: `job_fetches` rows older than 30 days are deleted by a routine in the worker loop (not built yet; `CLAUDE.md` lists it as the second exception to "never delete data").
+- **Tests inside Docker** (`chore/docker-tests`, `7ba06d2`): a `test` stage in the `Dockerfile` and a `test` service in `docker-compose.yml` (profile `test`, no secrets, read-only mounts). Run with `docker compose run --rm --build test`.
+- **Piece 2** (`feat/stage-fetches`, `a77a22f`): `save_posting` and `save_failure` stage every posting in `job_fetches` and list it in `job_listings`, in the same savepoint; `last_seen` uses `GREATEST` because `now()` is the transaction start.

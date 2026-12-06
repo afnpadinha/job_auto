@@ -43,15 +43,15 @@ def add_run(db: psycopg.Connection, source_id: int) -> int:
     return one(db, "INSERT INTO source_runs (source_id) VALUES (%s) RETURNING id", (source_id,))
 
 
-def add_job(db: psycopg.Connection, source_id: int) -> int:
+def add_job(db: psycopg.Connection) -> int:
     company_id = one(
         db, "INSERT INTO companies (name) VALUES (%s) RETURNING id", (f"co-{uuid4().hex[:8]}",)
     )
     return one(
         db,
-        "INSERT INTO jobs (source_id, company_id, title, description) "
-        "VALUES (%s, %s, 'Python Developer', 'Build things.') RETURNING id",
-        (source_id, company_id),
+        "INSERT INTO jobs (company_id, title, description, description_hash) "
+        "VALUES (%s, 'Python Developer', 'Build things.', %s) RETURNING id",
+        (company_id, f"hash-{uuid4().hex}"),
     )
 
 
@@ -87,7 +87,7 @@ def listing_values(db: psycopg.Connection, **changes: Any) -> dict[str, Any]:
     now = datetime.now(UTC)
     base = {
         "source_id": source_id,
-        "job_id": add_job(db, source_id),
+        "job_id": add_job(db),
         "listing_url": f"https://board.test/{uuid4().hex}",
         "first_seen": now,
         "last_seen": now,
@@ -150,20 +150,20 @@ def test_a_fetch_that_was_read_must_have_a_job(db: psycopg.Connection) -> None:
 
 
 def test_a_fetch_that_was_read_is_accepted_with_its_job(db: psycopg.Connection) -> None:
-    job_id = add_job(db, add_source(db))
+    job_id = add_job(db)
     db.execute(FETCH_SQL, fetch_values(extraction_status="done", job_id=job_id))
 
 
 def test_several_fetches_can_point_at_one_job(db: psycopg.Connection) -> None:
     source_id = add_source(db)
-    job_id = add_job(db, source_id)
+    job_id = add_job(db)
     run_id = add_run(db, source_id)
     db.execute(FETCH_SQL, fetch_values(job_id=job_id, source_run_id=run_id))
     db.execute(FETCH_SQL, fetch_values(job_id=job_id, source_run_id=run_id))
 
 
 def test_a_job_with_fetches_cannot_be_deleted(db: psycopg.Connection) -> None:
-    job_id = add_job(db, add_source(db))
+    job_id = add_job(db)
     db.execute(FETCH_SQL, fetch_values(job_id=job_id))
     rejects(db, errors.ForeignKeyViolation, "DELETE FROM jobs WHERE id = %s", (job_id,))
 

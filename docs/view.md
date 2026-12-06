@@ -39,7 +39,7 @@ Priority:
 - borderline scores just below the threshold (e.g. 50-69)
 - the audit sample: about 10% of rejected items, picked at random
 
-**Excludes:** items you've already decided, duplicates (`duplicate_of` is set), archived jobs.
+**Excludes:** items you've already decided, archived jobs. Duplicates need no exclusion: a job we already have never gets a second row.
 
 | Column | Meaning |
 |---|---|
@@ -170,12 +170,12 @@ Sort by `demanded_liked DESC` where `have_it` is false to get the skills that wo
 | Column | Meaning |
 |---|---|
 | source | name |
-| found | every posting it returned |
-| first_seen | jobs it found before any other source |
+| found | every job it showed |
+| first_seen | jobs it showed before any other source |
 | exclusive | jobs no other source had |
 | liked | jobs you said yes to |
 
-**Built from:** jobs (with `duplicate_of`), sources, decisions. The query is already written in `database.md`, section 9.
+**Built from:** job_listings, sources, decisions. The query is already written in `database.md`, section 9.
 **Used by:** you, when deciding which sources to switch off.
 
 ### `prompt_performance` (implemented)
@@ -230,10 +230,10 @@ Sort by `demanded_liked DESC` where `have_it` is false to get the skills that wo
 
 | Column | Meaning |
 |---|---|
-| job_id, url, source | which posting |
+| fetch_id, url, source | which posting, and the source of its latest run |
 | extraction_attempts | tries so far |
 | last_error | why it failed |
-| fetched_at | when it was found |
+| fetched_at | when it was last fetched |
 
-**Built from:** jobs (`status = 'extraction_failed'`), sources.
+**Built from:** job_fetches (`extraction_status = 'failed'`), source_runs, sources. A row disappears when its posting is read, or when the 30-day cleanup removes it.
 **Used by:** the retry step, and the "needs attention" list on the review page.

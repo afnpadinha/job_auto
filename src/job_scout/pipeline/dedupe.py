@@ -1,29 +1,24 @@
-"""Pipeline step 3: mark a job that is already known under the same company as a duplicate.
+"""Pipeline step 3, near-copy rungs: the comparison of two jobs of the same company. Parked.
 
-The ideal is one row per job, reached by saving the company's own page as the job's `url`.
-This step is the fallback for postings that could not be traced to that page. It only
-compares jobs of the same company, and goes from cheap to expensive:
+Exact duplicates are already stopped when a job is saved (see `pipeline/save.py`): the same
+link, or the same company, text and place, is the same job, and the database refuses a second
+row. What is left for this module is the fuzzy part, to be wired in once the main pipeline is
+done and real data shows how many pairs the exact check leaves undecided. It only compares
+jobs of the same company, and goes from cheap to expensive:
 
 1. the same location (a missing one never contradicts), then
 2. the same description hash, an exact copy, or
 3. a near copy: text similarity (`pg_trgm`) above a minimum, the same title and posted
    close in time.
 
-Anything left undecided stays an original. A later step may ask an LLM about those.
-A duplicate keeps its row and points to the original through `duplicate_of`; nothing is
-deleted. The original is the job of that company that was deduped first, so the order in
-which jobs are processed decides it, not their ids.
+These are pure functions: nothing here reads or writes the database yet. Anything left
+undecided stays a separate job. A later step may ask an LLM about those.
 """
 
 import hashlib
-import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-
-import psycopg
-
-logger = logging.getLogger(__name__)
 
 # Starting values, to tune with real data (see docs/on_going.md).
 SIMILARITY_MINIMUM = 0.8
@@ -120,95 +115,3 @@ def find_original(new: JobFacts, candidates: list[Candidate]) -> int | None:
     if not matches:
         return None
     return min(matches, key=lambda candidate: (-candidate.similarity, candidate.job_id)).job_id
-
-
-def dedupe_job(conn: psycopg.Connection, job_id: int) -> int | None:
-    """Store the job's hash and point it to the original it duplicates, if any.
-
-    Does not commit: the lock below is held until the caller commits or rolls back. Safe to
-    call twice for the same job and from several workers at once.
-
-    Args:
-        conn: A connection of this worker.
-        job_id: A job that has a company and a description.
-
-    Returns:
-        The id of the original this job duplicates, or None if it is an original.
-
-    Raises:
-        ValueError: If the job does not exist or has no company or description.
-    """
-    row = conn.execute(
-        """
-        SELECT company_id, description, title, location, coalesce(posted_at, fetched_at)
-        FROM jobs WHERE id = %s
-        """,
-        (job_id,),
-    ).fetchone()
-    if row is None or row[0] is None or row[1] is None:
-        raise ValueError(f"Job {job_id} has no company or description to dedupe")
-    company_id, description, title, location, seen_at = row
-    new = JobFacts(description_hash(description), title, location, seen_at)
-
-    # One company is deduped by one worker at a time. Without this, two copies of the same
-    # posting handled at once would not see each other and would both become originals.
-    conn.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"dedupe-company-{company_id}",)
-    )
-
-    # Only originals that were deduped already (they have a hash) can be duplicated. A
-    # company has few open jobs, so comparing with all of them is cheap.
-    candidates = [
-        Candidate(found[0], JobFacts(found[4], found[1], found[2], found[3]), float(found[5]))
-        for found in conn.execute(
-            """
-            SELECT o.id, o.title, o.location, coalesce(o.posted_at, o.fetched_at),
-                   o.description_hash, similarity(o.description, %s)
-            FROM jobs o
-            WHERE o.company_id = %s AND o.id <> %s
-              AND o.duplicate_of IS NULL AND o.description_hash IS NOT NULL
-            """,
-            (description, company_id, job_id),
-        )
-    ]
-    original = find_original(new, candidates)
-
-    # Running this again for the same job gives the same answer, so a second worker that
-    # picked the same job does no harm.
-    updated = conn.execute(
-        "UPDATE jobs SET description_hash = %s, duplicate_of = %s WHERE id = %s RETURNING id",
-        (new.description_hash, original, job_id),
-    ).fetchone()
-    if updated is None:
-        raise ValueError(f"Job {job_id} was deleted while it was being deduped")
-    return original
-
-
-def dedupe_new_jobs(conn: psycopg.Connection) -> int:
-    """Dedupe every job that has not been deduped yet, committing after each one.
-
-    Committing per job keeps each company lock short, so other workers are not held up.
-    Jobs without a company or a description (extraction failures) are left alone.
-
-    Returns:
-        How many jobs were found to be duplicates.
-    """
-    job_ids = [
-        found[0]
-        for found in conn.execute(
-            """
-            SELECT id FROM jobs
-            WHERE status = 'new' AND description_hash IS NULL
-              AND company_id IS NOT NULL AND description IS NOT NULL
-            ORDER BY id
-            """
-        )
-    ]
-    conn.commit()  # end the read transaction, so the first job's lock starts clean
-    duplicates = 0
-    for job_id in job_ids:
-        if dedupe_job(conn, job_id) is not None:
-            duplicates += 1
-        conn.commit()
-    logger.info("Deduped %d new job(s), %d duplicate(s)", len(job_ids), duplicates)
-    return duplicates

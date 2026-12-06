@@ -13,9 +13,9 @@ How a job or lead moves from the internet to an application. Table and view name
 flowchart TD
   T[0. Trigger: worker every 15 min] --> F[1. Fetch]
   F --> E[2. Extract]
-  E -->|fails| X[(extraction_failed, retried)]
-  E --> D[3. Dedupe]
-  D -->|duplicate| S[(stop: duplicate_of set)]
+  E -->|fails| X[(job_fetches: failed, retried)]
+  E --> D[3. Dedupe, as the job is saved]
+  D -->|same job| S[(stop: attached to the job we have)]
   D --> C[4. Enrich company]
   C --> K[5. Extract skills]
   K --> CL[6. Classify]
@@ -79,7 +79,7 @@ The agent connects to `imap.mail.me.com:993` and only ever opens that one folder
 | When | every 15 minutes (`pipeline/runner.py`, started with `python -m job_scout`). A cycle that is still running is never cut short: the next one starts 15 minutes after it ends |
 | Before | sync `sources.yaml` into `sources` (see Sources, below). A bad file is logged and the cycle runs with what the database has |
 | First | close runs left open for more than 12 minutes (a crashed worker) as failed, "abandoned", so their source is not blocked forever. A run whose row is locked is skipped: its worker is saving, so it is alive |
-| Then | fetch the due sources side by side (at most 4 at a time, one thread and one database connection each). A due source with no parser is skipped with a warning. A source that fails does not stop the others: its error is logged and kept in its run<br>When the fetches are done, **dedupe runs on every new job**, also when nothing was fetched, so a failed dedupe is picked up by the next cycle. A dedupe error is logged and kept in the cycle report; the fetched jobs stay saved |
+| Then | fetch the due sources side by side (at most 4 at a time, one thread and one database connection each). A due source with no parser is skipped with a warning. A source that fails does not stop the others: its error is logged and kept in its run |
 | Stopping | SIGTERM (`docker stop`) or Ctrl+C: the running cycle finishes, the wait between cycles ends at once, no run is left open. A crashed cycle (database down, a bug) is logged and the loop tries again next time |
 | Reads | `source_health WHERE is_due` |
 | Writes | one `source_runs` row per due source, committed straight away before fetching |
@@ -95,7 +95,7 @@ The agent connects to `imap.mail.me.com:993` and only ever opens that one folder
 | ats | GET the company's job feed |
 | Language gate | right after parsing: only **English** postings are kept. A posting with less than half of its title + description in English (German, French, Dutch...) is dropped before it is saved, and never enters the pipeline. It still counts in `found`, not in `new`. Detected by a local detector (no LLM) that splits the text by language. It leans towards keeping: a text whose language can't be detected is kept. This is the one case where a posting is not kept; the classifier's "requires German" filter rule is separate |
 | Order | claim the source (the open run row, committed), fetch, parse, language gate, then save the postings and close the run in one transaction. A posting the database cannot store (such as a NUL character) is counted in `failed` and logged, the others are saved. Anything unexpected rolls back that run's saves and closes it as `other` |
-| Staging | each posting is also staged next to its job, in the same savepoint: `job_fetches` gets one row per link (the raw payload, `done` when it was read, `failed` with the reason and one more attempt each time the same link fails again, never downgraded once `done`), and a posting that became a job gets a `job_listings` row for its source. Seeing the same link again updates those rows (`fetched_at`, the run, `last_seen`) instead of adding more. A posting or failure without a link cannot be matched, so each one adds a `job_fetches` row until the 30 day cleanup removes it |
+| Staging | each posting is also staged next to its job, in the same savepoint: `job_fetches` gets one row per link (the raw payload, `done` when it was read, `failed` with the reason and one more attempt each time the same link fails again, never downgraded once `done`), and a posting that became a job, or turned out to be a job we already have, gets a `job_listings` row for its source. Seeing the same link again updates those rows (`fetched_at`, the run, `last_seen`) instead of adding more. A posting or failure without a link cannot be matched, so each one adds a `job_fetches` row until the 30 day cleanup removes it |
 | Writes | `source_runs` counts: found, new, failed, error; `job_fetches` and `job_listings` as above |
 | On failure | the run records the reason in `error` and its category in `error_type` (timeout, network, blocked, http_error, bad_response, other). Three failed runs in a row show a warning on the review page (`source_health`) |
 
@@ -106,20 +106,21 @@ The agent connects to `imap.mail.me.com:993` and only ever opens that one folder
 | api / ats | fields map straight onto the job. The description is converted from HTML to **plain text** (line breaks, list items and punctuation kept); the original HTML stays in `raw` |
 | email | title, company, location and link come from the email. The full description is fetched from the company's ATS or careers page. If none is found, the email snippet is used and the job is marked partial |
 | Messy text | hours, work mode and contract type are read by the LLM |
-| Writes | `jobs`, with `raw` always saved and `source_urls` set to `{source name: link}` for the source that found it (empty when the posting has no link) |
-| On failure | status `extraction_failed`, `extraction_attempts` + 1, `last_error` set; retried on later runs and listed in `extraction_failures`. When the same URL later arrives readable, the failed row is repaired in place (same id, status `new`, links of both sources kept) instead of being skipped; a job in any other status is never overwritten. The database decides the winner if two workers do it at once |
+| Writes | `jobs` (company, `canonical_url`, title, location, work mode, contract type, description and its `description_hash`, `posted_at`), unless the posting is a job we already have (step 3), and the staging rows described in step 1. The raw payload lives in `job_fetches`, not in `jobs` |
+| On failure | **no job is created.** The posting is staged in `job_fetches` as `failed`, with the reason in `last_error` and `extraction_attempts` + 1 each time the same link fails again; it is retried when a later run fetches it again. When the same link later arrives readable, it becomes a normal new job and its `job_fetches` row turns `done` (the failed tries stay counted). A job that already exists is never overwritten. The database decides the winner if two workers save the same link at once |
 
-The minimum to count as a job is company, title and description. The database rejects anything less unless it's marked `extraction_failed`.
+The minimum to count as a job is company, title and description (a `needs_text` job may lack the description). The database rejects anything less. There is no "failed" job status: a posting that cannot be read is only a `failed` row in `job_fetches`.
 
 ### 3. Dedupe
 | | |
 |---|---|
-| Who | code |
-| Steps | 1. find or create the company (case-insensitive name)<br>2. URL already seen (`url` or any link in `source_urls`) → skip<br>3. only jobs of the **same company** are compared, cheapest check first: **different location** (both known and not the same place) → not a duplicate; **same `description_hash`** → duplicate; **text similarity (`pg_trgm`) ≥ 0.8 and the same title and posted within 14 days** → duplicate<br>4. anything undecided stays an original (a later step may ask an LLM, and maybe an embedding model first) |
-| Writes | `description_hash` and `duplicate_of` on the new job |
-| Original | the job of that company that was deduped **first**, not the one with the lowest id. One company is deduped by one worker at a time (a Postgres advisory lock), so two copies handled at once cannot both become originals |
-| Which jobs | `status = 'new'` with a company and a description and no `description_hash` yet. Extraction failures are skipped |
-| Result | **duplicates stop here.** They're kept, hidden from review, and shown as "also on" |
+| Who | code, inside `save_posting`: there is no separate step or sweep |
+| When | as each posting is saved, so a duplicate never becomes a row and nothing is left to dedupe later |
+| Rule | **exact matches only, for now.** A posting is a job we already have when its link is already a job's `canonical_url`, or when a job of the **same company** has the same `description_hash` (case, punctuation and spacing ignored) at the same place (compared without case or edge spaces; a missing place counts as empty) |
+| How | the database decides, not a check followed by an insert: `save_posting` inserts with `ON CONFLICT DO NOTHING` against the unique link and the unique index `jobs_same_text_uq`, and if nothing was inserted it looks up the job that won. Two workers saving the same job at once give one job |
+| Writes | nothing new on the loser: no job row, but its `job_fetches` row is linked to the existing job and its `job_listings` row says which source showed it (this is "also on"). An existing job is never edited by a later posting |
+| Result | **duplicates stop here.** One job, with a listing per source |
+| Parked | near copies (text similarity, same title, close dates; "Berlin" against "Berlin, Germany"). The comparison functions are in `pipeline/dedupe.py` and tested, but not called. They come back after the main pipeline is done, once real data shows how many pairs the exact rule leaves |
 
 ### 4. Enrich company
 | | |
@@ -186,13 +187,13 @@ For a job you found yourself. It gets the same treatment as everything else.
 |---|---|---|
 | 1. Paste | you | a link or the job text, in a box on the review page |
 | 2. Read | code / LLM | **link:** fetched and extracted like an ATS or careers page (LinkedIn links can't be fetched, so paste the text). **Text:** the LLM extracts title, company, location, hours and description. Saved under the `manual` source, with no `source_run` |
-| 3. Same steps | code / LLM | Dedupe → Enrich company → Extract skills → Classify (steps 3-6 of the jobs flow) |
+| 3. Same steps | code / LLM | Dedupe (as it is saved) → Enrich company → Extract skills → Classify (steps 3-6 of the jobs flow) |
 | 4. Review | you | **always shown, whatever the score**, with the full card right away and **yes pre-selected**: pasting a job usually means you want it. Confirm with one tap, or switch to no and give a reason |
 
 **Differences from scouted jobs**
 - **Processed on paste:** it runs through the steps as soon as you paste it, never on a schedule, so the `manual` source is skipped by the trigger (step 0).
-- **Already in the database:** dedupe finds it and shows the existing job, with your decision if you made one.
-- **No link:** `url` stays empty, and dedupe relies on the description hash and text similarity.
+- **Already in the database:** the save finds the existing job and shows it, with your decision if you made one.
+- **No link:** `canonical_url` stays empty, and the job is recognised by its description hash, company and place.
 - **Stronger learning signal:** a pasted job you say yes to that the classifier scored low is a clear miss. It counts as a false negative for the active prompt and goes to the learner as evidence.
 
 ---

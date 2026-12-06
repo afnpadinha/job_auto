@@ -16,8 +16,8 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 CREATE TYPE work_mode          AS ENUM ('onsite', 'hybrid', 'remote');
 CREATE TYPE employment_type    AS ENUM ('full_time', 'part_time', 'internship', 'working_student', 'freelance');
 -- needs_text: we know the job (title, company) but not its text yet; the pipeline keeps looking for it.
--- extraction_failed is a leftover: the failure moves to job_fetches.extraction_status and this value goes with it.
-CREATE TYPE job_status         AS ENUM ('needs_text', 'new', 'extraction_failed', 'classified', 'reviewed', 'applied', 'archived');
+-- A posting that could not be read is not a job: it is a failed row in job_fetches.
+CREATE TYPE job_status         AS ENUM ('needs_text', 'new', 'classified', 'reviewed', 'applied', 'archived');
 CREATE TYPE decision           AS ENUM ('yes', 'no');
 CREATE TYPE importance         AS ENUM ('required', 'nice_to_have');
 CREATE TYPE application_status AS ENUM ('applied', 'interview', 'offer', 'rejected', 'ghosted');
@@ -211,49 +211,41 @@ CREATE INDEX source_runs_source_idx ON source_runs (source_id, started_at DESC);
 -- "check if running" and "start running" for two workers to slip into.
 CREATE UNIQUE INDEX source_runs_one_open_uq ON source_runs (source_id) WHERE finished_at IS NULL;
 
--- One row per posting found.
+-- One row per job. The same job seen on several boards, or on a board and on the company's own
+-- page, is still one row: where it was shown is in job_listings, what we fetched is in job_fetches.
 CREATE TABLE jobs (
-  id                  bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  company_id          bigint REFERENCES companies(id),
-  source_id           bigint NOT NULL REFERENCES sources(id),
-  source_run_id       bigint,                       -- null if added by hand
-  url                 text UNIQUE,                  -- the company's own page when we found it, else the board's page; null only for pasted text without a link
-  source_urls         jsonb NOT NULL DEFAULT '{}',  -- where each source found it: {"arbeitnow": "https://..."}, keys are sources.name
-  title               text,
-  location            text,
-  work_mode           work_mode,
-  employment_type     employment_type,
-  hours_min           smallint CHECK (hours_min BETWEEN 1 AND 80),
-  hours_max           smallint CHECK (hours_max BETWEEN 1 AND 80),
-  description         text,
-  description_hash    text,                         -- hash of the cleaned description (lowercase, no HTML/punctuation)
-  duplicate_of        bigint REFERENCES jobs(id) ON DELETE SET NULL,   -- null = original; else the first job seen
-  raw                 jsonb,                        -- original payload or {"html": "..."}; always saved first
-  posted_at           timestamptz,
-  fetched_at          timestamptz NOT NULL DEFAULT now(),
-  status              job_status NOT NULL DEFAULT 'new',
-  extraction_attempts smallint NOT NULL DEFAULT 0,
-  last_error          text,
+  id               bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  company_id       bigint NOT NULL REFERENCES companies(id),
+  canonical_url    text UNIQUE,                  -- the company's own page when we found it, else the first board's page; null only for pasted text without a link
+  title            text NOT NULL,
+  location         text,
+  work_mode        work_mode,
+  employment_type  employment_type,
+  hours_min        smallint CHECK (hours_min BETWEEN 1 AND 80),
+  hours_max        smallint CHECK (hours_max BETWEEN 1 AND 80),
+  description      text,                         -- null only while status is needs_text
+  description_hash text,                         -- hash of the cleaned description (lowercase, no HTML/punctuation)
+  posted_at        timestamptz,
+  status           job_status NOT NULL DEFAULT 'new',
+  created_at       timestamptz NOT NULL DEFAULT now(),
+  updated_at       timestamptz NOT NULL DEFAULT now(),
   CHECK (hours_min IS NULL OR hours_max IS NULL OR hours_min <= hours_max),
-  CHECK (duplicate_of IS NULL OR duplicate_of <> id),
-  -- A JSON object of source name -> link, with text values only.
-  CHECK (jsonb_typeof(source_urls) = 'object'
-         AND NOT jsonb_path_exists(source_urls, 'strict $.* ? (@.type() != "string")')),
-  -- Minimum to count as a job. Anything less must be marked extraction_failed. A needs_text job
-  -- is the one case that may lack a description: its title and company are all we know so far.
-  CHECK (status = 'extraction_failed'
-         OR (company_id IS NOT NULL AND title IS NOT NULL
-             AND (description IS NOT NULL OR status = 'needs_text'))),
-  -- The run must belong to the same source:
-  FOREIGN KEY (source_run_id, source_id) REFERENCES source_runs(id, source_id)
+  -- A job has its text, except one we only know by title and company so far.
+  CHECK (description IS NOT NULL OR status = 'needs_text'),
+  -- The hash always goes with the text it was made from: the duplicate check depends on it.
+  CHECK ((description IS NULL) = (description_hash IS NULL))
 );
 CREATE INDEX jobs_status_idx  ON jobs (status);
 CREATE INDEX jobs_company_idx ON jobs (company_id);
 CREATE INDEX jobs_posted_idx  ON jobs (posted_at DESC);
--- Duplicate detection: exact match within a company, then text similarity.
-CREATE INDEX jobs_company_hash_idx ON jobs (company_id, description_hash);
+-- The same text, at the same company and place, is the same job. The database refuses the second
+-- row, so two workers can never both insert it. A missing place counts as an empty one, and
+-- "Berlin" and "Berlin, Germany" count as different places: when unsure, keep two jobs.
+-- Jobs without a text yet (null hash) are never compared.
+CREATE UNIQUE INDEX jobs_same_text_uq
+  ON jobs (company_id, description_hash, lower(btrim(coalesce(location, ''))));
+-- For the near-copy check (text similarity), which comes after the main pipeline is done.
 CREATE INDEX jobs_description_trgm ON jobs USING gin (description gin_trgm_ops);
-CREATE INDEX jobs_duplicate_of_idx ON jobs (duplicate_of);
 
 -- Staging: one row per individual posting we fetched, saved exactly as it arrived, before it is
 -- read. The job it becomes is filled in later, so job_id is empty until then (and stays empty if
@@ -276,7 +268,7 @@ CREATE INDEX job_fetches_job_idx ON job_fetches (job_id);
 -- The retry queue: postings still waiting to be read, or that failed.
 CREATE INDEX job_fetches_unread_idx ON job_fetches (fetched_at) WHERE extraction_status <> 'done';
 
--- Where each source showed a job, and when we saw it. Replaces jobs.source_urls. One job can have a
+-- Where each source showed a job, and when we saw it. One job can have a
 -- listing on many sources; the same link is stored once per source.
 CREATE TABLE job_listings (
   id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -535,3 +527,4 @@ CREATE TABLE applications (
 CREATE TRIGGER profile_updated_at     BEFORE UPDATE ON profile     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 CREATE TRIGGER experiences_updated_at BEFORE UPDATE ON experiences FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 CREATE TRIGGER companies_updated_at   BEFORE UPDATE ON companies   FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+CREATE TRIGGER jobs_updated_at        BEFORE UPDATE ON jobs        FOR EACH ROW EXECUTE FUNCTION set_updated_at();

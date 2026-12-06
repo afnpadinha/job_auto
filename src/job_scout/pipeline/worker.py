@@ -1,10 +1,9 @@
-"""Pipeline step 0, the worker: one cycle fetches every source that is due, then dedupes.
+"""Pipeline step 0, the worker: one cycle fetches every source that is due.
 
 A cycle first frees sources blocked by a crashed run, then fetches the due sources side by
 side, each in its own thread with its own database connection. A source that fails does not
 stop the others: its error is logged, kept in the report and (by the fetch step) in its run.
-When the fetches are done, the new jobs are deduped, also when nothing was fetched, so a
-cycle picks up whatever an earlier failed cycle left undeduped.
+Duplicates are stopped as each job is saved, so there is no separate dedupe step.
 """
 
 import logging
@@ -16,7 +15,6 @@ import httpx
 import psycopg
 
 from job_scout.db.connection import connect
-from job_scout.pipeline.dedupe import dedupe_new_jobs
 from job_scout.pipeline.fetch import FetchOutcome, fetch_arbeitnow
 from job_scout.pipeline.trigger import DueSource, close_abandoned_runs, due_sources
 
@@ -56,16 +54,11 @@ class CycleReport:
         abandoned: Runs closed because a crashed worker left them open.
         results: One entry per source that was fetched or attempted.
         skipped: Names of due sources that have no parser yet.
-        duplicates: Jobs the dedupe step found to be duplicates in this cycle.
-        dedupe_error: The exception that stopped the dedupe step, if one did. The fetched
-            jobs are saved anyway, and the next cycle dedupes them.
     """
 
     abandoned: int
     results: list[SourceResult]
     skipped: list[str]
-    duplicates: int = 0
-    dedupe_error: Exception | None = None
 
 
 def run_cycle(
@@ -102,14 +95,7 @@ def run_cycle(
             for source in to_fetch
         ]
         results = [future.result() for future in futures]
-    duplicates, dedupe_error = _dedupe(database_url)
-    return CycleReport(
-        abandoned=abandoned,
-        results=results,
-        skipped=skipped,
-        duplicates=duplicates,
-        dedupe_error=dedupe_error,
-    )
+    return CycleReport(abandoned=abandoned, results=results, skipped=skipped)
 
 
 def _fetch_source(
@@ -124,17 +110,3 @@ def _fetch_source(
     except Exception as error:  # returned in the result and logged, so it is not swallowed
         logger.exception("Fetching source %s failed", source.name)
         return SourceResult(source.name, error=error)
-
-
-def _dedupe(database_url: str) -> tuple[int, Exception | None]:
-    """Dedupe the new jobs on a connection of its own. Never raises, like `_fetch_source`.
-
-    Safe next to another cycle doing the same: dedupe locks one company at a time (see
-    `dedupe_job`).
-    """
-    try:
-        with connect(database_url) as conn:
-            return dedupe_new_jobs(conn), None
-    except Exception as error:  # returned in the report and logged, so it is not swallowed
-        logger.exception("Dedupe failed")
-        return 0, error

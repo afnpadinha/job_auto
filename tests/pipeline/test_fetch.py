@@ -40,8 +40,14 @@ GERMAN_TEXT = (
 # ---- helpers -------------------------------------------------------------------------------
 
 
-def item(slug: str, *, company: str = "Acme", text: str = ENGLISH_TEXT, **changes: Any) -> dict:
-    """One posting shaped like the Arbeitnow API returns it."""
+def item(slug: str, *, company: str = "Acme", text: str | None = None, **changes: Any) -> dict:
+    """One posting shaped like the Arbeitnow API returns it.
+
+    Each slug gets its own text unless one is given: the same text at the same company and
+    place is the same job, and most tests want separate jobs.
+    """
+    if text is None:
+        text = f"{ENGLISH_TEXT} Reference {slug}."
     base: dict[str, Any] = {
         "slug": slug,
         "company_name": company,
@@ -87,12 +93,16 @@ def source_id(test_db_url: str, schema_loaded: None) -> Iterator[int]:
         yield created
     finally:
         with psycopg.connect(test_db_url) as conn:
+            job_ids = [
+                found[0]
+                for found in conn.execute(
+                    "SELECT job_id FROM job_listings WHERE source_id = %s", (created,)
+                )
+            ]
             company_ids = [
                 found[0]
                 for found in conn.execute(
-                    "SELECT DISTINCT company_id FROM jobs "
-                    "WHERE source_id = %s AND company_id IS NOT NULL",
-                    (created,),
+                    "SELECT DISTINCT company_id FROM jobs WHERE id = ANY(%s)", (job_ids,)
                 )
             ]
             conn.execute(
@@ -100,7 +110,7 @@ def source_id(test_db_url: str, schema_loaded: None) -> Iterator[int]:
                 "(SELECT id FROM source_runs WHERE source_id = %s)",
                 (created,),
             )
-            conn.execute("DELETE FROM jobs WHERE source_id = %s", (created,))
+            conn.execute("DELETE FROM jobs WHERE id = ANY(%s)", (job_ids,))
             conn.execute("DELETE FROM source_runs WHERE source_id = %s", (created,))
             conn.execute("DELETE FROM sources WHERE id = %s", (created,))
             conn.execute("DELETE FROM companies WHERE id = ANY(%s)", (company_ids,))
@@ -130,22 +140,29 @@ def run_row(test_db_url: str, run_id: int) -> tuple:
 
 
 def job_count(test_db_url: str, source: int) -> int:
-    return rows(test_db_url, "SELECT count(*) FROM jobs WHERE source_id = %s", (source,))[0][0]
+    """The jobs this source lists."""
+    return rows(test_db_url, "SELECT count(*) FROM job_listings WHERE source_id = %s", (source,))[
+        0
+    ][0]
 
 
 # ---- a normal fetch ------------------------------------------------------------------------
 
 
-def test_a_fetch_records_the_link_under_the_name_of_its_source(
+def test_a_fetch_lists_each_job_on_its_source_with_the_boards_link(
     test_db_url: str, source_id: int
 ) -> None:
     client, _ = client_returning([item("a")])
 
     run_fetch(test_db_url, source_id, client)
 
-    name = rows(test_db_url, "SELECT name FROM sources WHERE id = %s", (source_id,))[0][0]
-    saved = rows(test_db_url, "SELECT source_urls FROM jobs WHERE source_id = %s", (source_id,))
-    assert saved == [({name: item("a")["url"]},)]
+    listed = rows(
+        test_db_url,
+        "SELECT l.listing_url, j.canonical_url FROM job_listings l JOIN jobs j ON j.id = l.job_id "
+        "WHERE l.source_id = %s",
+        (source_id,),
+    )
+    assert listed == [(item("a")["url"], item("a")["url"])]
 
 
 def test_a_fetch_saves_the_postings_and_closes_the_run(test_db_url: str, source_id: int) -> None:
@@ -161,17 +178,36 @@ def test_a_fetch_saves_the_postings_and_closes_the_run(test_db_url: str, source_
     assert run_row(test_db_url, outcome.run_id) == (True, 3, 3, 0, None, None)
     saved = rows(
         test_db_url,
-        "SELECT url, source_run_id, status FROM jobs WHERE source_id = %s ORDER BY url",
+        "SELECT j.canonical_url, f.source_run_id, j.status FROM jobs j "
+        "JOIN job_fetches f ON f.job_id = j.id JOIN job_listings l ON l.job_id = j.id "
+        "WHERE l.source_id = %s ORDER BY j.canonical_url",
         (source_id,),
     )
     assert saved == [(i["url"], outcome.run_id, "new") for i in items]
     companies = rows(
         test_db_url,
         "SELECT DISTINCT c.name FROM jobs j JOIN companies c ON c.id = j.company_id "
-        "WHERE j.source_id = %s ORDER BY c.name",
+        "JOIN job_listings l ON l.job_id = j.id WHERE l.source_id = %s ORDER BY c.name",
         (source_id,),
     )
     assert companies == [("Acme",), ("Beta",)]
+
+
+def test_two_postings_with_the_same_text_are_one_job(test_db_url: str, source_id: int) -> None:
+    same = [item("a", text=ENGLISH_TEXT), item("b", text=ENGLISH_TEXT)]
+    client, _ = client_returning(same)
+
+    outcome = run_fetch(test_db_url, source_id, client)
+
+    assert outcome is not None
+    assert (outcome.found, outcome.new) == (2, 1)  # the second is a job we already have
+    assert job_count(test_db_url, source_id) == 2  # both links are listed...
+    jobs = rows(
+        test_db_url,
+        "SELECT count(DISTINCT job_id) FROM job_listings WHERE source_id = %s",
+        (source_id,),
+    )
+    assert jobs == [(1,)]  # ...on one job
 
 
 def test_fetching_the_same_page_twice_adds_nothing_new(test_db_url: str, source_id: int) -> None:
@@ -214,18 +250,21 @@ def test_postings_that_are_not_english_or_not_readable_are_handled(
     assert run_row(test_db_url, outcome.run_id) == (True, 4, 2, 1, None, None)
     saved = rows(
         test_db_url,
-        "SELECT url, status FROM jobs WHERE source_id = %s ORDER BY url",
+        "SELECT j.canonical_url, j.status FROM jobs j JOIN job_listings l ON l.job_id = j.id "
+        "WHERE l.source_id = %s ORDER BY j.canonical_url",
         (source_id,),
     )
     assert saved == [
-        ("https://www.arbeitnow.com/jobs/bad", "extraction_failed"),
         ("https://www.arbeitnow.com/jobs/en1", "new"),
         ("https://www.arbeitnow.com/jobs/en2", "new"),
-    ]  # the German posting is not saved at all
-    reason = rows(test_db_url, "SELECT last_error FROM jobs WHERE url = %s", (unreadable["url"],))[
-        0
-    ][0]
-    assert "description" in reason
+    ]  # neither the German posting nor the unreadable one is a job
+    staged = rows(
+        test_db_url,
+        "SELECT extraction_status, job_id, last_error FROM job_fetches WHERE url = %s",
+        (unreadable["url"],),
+    )
+    assert [(status, job) for status, job, _ in staged] == [("failed", None)]
+    assert "description" in staged[0][2]
 
 
 def test_a_posting_the_database_cannot_store_loses_only_that_posting(

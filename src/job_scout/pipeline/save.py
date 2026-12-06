@@ -1,12 +1,15 @@
 """Save parsed postings, and the ones that could not be parsed, into the database.
 
-Duplicates are stopped by the database (unique company name, unique job URL), not by
-a separate check, so two workers can never both insert the same row. None of these
-functions commit. The caller owns the transaction.
+Duplicates are stopped by the database, not by a separate check, so two workers can never
+both insert the same row: a company name is unique, a job link is unique, and so is the same
+text at the same company and place (see `jobs_same_text_uq`). A posting that turns out to be a
+job we already have creates no row: it is attached to that job, through its fetch and its
+listing. None of these functions commit. The caller owns the transaction.
 
-Every posting is also staged: its raw payload goes into `job_fetches` (one row per link, so
+Every posting is staged: its raw payload goes into `job_fetches` (one row per link, so
 seeing a posting again updates its row), and a posting that became a job is listed on its
-source in `job_listings`. Both are written in the caller's transaction, next to the job.
+source in `job_listings`. A posting that could not be read is only staged, as `failed`: it
+has no job. All of it is written in the caller's transaction.
 """
 
 from typing import Any
@@ -14,25 +17,37 @@ from typing import Any
 import psycopg
 from psycopg.types.json import Jsonb
 
+from job_scout.pipeline.dedupe import description_hash
 from job_scout.sources.models import JobPosting, ParseFailure
 
-# {source name: link} for the source that found the job, or {} when there is no link. The
-# name is read in SQL, so saving a job needs no extra query. Takes the link, the source id
-# and the link again, in that order.
-_SOURCE_URLS_SQL = """coalesce(
-    (SELECT jsonb_build_object(name, %s::text) FROM sources WHERE id = %s AND %s::text IS NOT NULL),
-    '{}'::jsonb)"""
 
+def _existing_job_id(
+    conn: psycopg.Connection,
+    company_id: int,
+    url: str | None,
+    text_hash: str,
+    location: str | None,
+) -> int:
+    """Return the id of the job a posting turned out to be, once the database refused it.
 
-def _source_urls_params(url: str | None, source_id: int) -> tuple[str | None, int, str | None]:
-    """The three values `_SOURCE_URLS_SQL` needs."""
-    return url, source_id, url
-
-
-def _job_id_for_url(conn: psycopg.Connection, url: str) -> int | None:
-    """Return the id of the job saved under this URL, or None if there is none."""
-    row = conn.execute("SELECT id FROM jobs WHERE url = %s", (url,)).fetchone()
-    return None if row is None else row[0]
+    The link decides first. Otherwise it is the job with the same text, company and place,
+    the same rule as the unique index `jobs_same_text_uq`.
+    """
+    row = None
+    if url is not None:
+        row = conn.execute("SELECT id FROM jobs WHERE canonical_url = %s", (url,)).fetchone()
+    if row is None:
+        row = conn.execute(
+            """
+            SELECT id FROM jobs
+            WHERE company_id = %s AND description_hash = %s
+              AND lower(btrim(coalesce(location, ''))) = lower(btrim(coalesce(%s::text, '')))
+            """,
+            (company_id, text_hash, location),
+        ).fetchone()
+    # The insert only does nothing when one of the unique rules matched an existing job.
+    assert row is not None
+    return row[0]
 
 
 def _stage_posting(
@@ -70,14 +85,19 @@ def _stage_posting(
     )
 
 
-def _stage_failure(
-    conn: psycopg.Connection, failure: ParseFailure, url: str | None, run_id: int
-) -> None:
+def _link_of(raw: Any) -> str | None:
+    """Return the posting's link from its raw payload, or None if it has no usable one."""
+    url = raw.get("url") if isinstance(raw, dict) else None
+    return url if isinstance(url, str) else None
+
+
+def _stage_failure(conn: psycopg.Connection, failure: ParseFailure, run_id: int) -> None:
     """Record that this posting was fetched but could not be read.
 
     Each failed read of the same link counts as one more attempt. A posting that was already
     read is never marked as failed again. No job is linked: an unreadable posting has none.
     """
+    url = _link_of(failure.raw)
     conn.execute(
         """
         INSERT INTO job_fetches (source_run_id, url, raw, extraction_status,
@@ -117,97 +137,54 @@ def find_or_create_company(conn: psycopg.Connection, name: str) -> int:
 def save_posting(
     conn: psycopg.Connection, posting: JobPosting, source_id: int, run_id: int
 ) -> bool:
-    """Save a posting as a new job, unless a job with the same URL already exists.
+    """Save a posting as a new job, unless it is a job we already have.
 
-    A job saved earlier as `extraction_failed` is not a real job yet, only a reserved URL, so
-    a posting that now reads well takes its place: the same row (same id) becomes a normal
-    `new` job, and the links of the sources that found it are kept. Any other existing job
-    is left alone. The database picks the winner when two workers do this at once.
+    It is a job we already have when its link is known, or when a job of the same company has
+    the same text at the same place. Then no row is added: the posting is attached to that
+    job, so a second board's copy of a job is one job with two listings. An existing job is
+    never touched. A link that failed to read earlier has no job, so when it reads well it
+    simply becomes a new one, and its `job_fetches` row turns from `failed` to `done`. The
+    database picks the winner when two workers save the same job at once.
 
     Returns:
-        True if a new job was saved (or a failed one repaired), False if the URL was already
-        known. Either way the posting is staged in `job_fetches` and listed in `job_listings`.
+        True if a new job was saved, False if it was a job we already have. Either way the
+        posting is staged in `job_fetches` and listed in `job_listings`.
     """
     company_id = find_or_create_company(conn, posting.company_name)
+    text_hash = description_hash(posting.description)
     row = conn.execute(
         """
-        INSERT INTO jobs (company_id, source_id, source_run_id, url, title, location,
-                          work_mode, employment_type, description, raw, posted_at, source_urls)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, """
-        + _SOURCE_URLS_SQL
-        + """)
-        ON CONFLICT (url) DO UPDATE
-           SET company_id = EXCLUDED.company_id, source_id = EXCLUDED.source_id,
-               source_run_id = EXCLUDED.source_run_id, title = EXCLUDED.title,
-               location = EXCLUDED.location, work_mode = EXCLUDED.work_mode,
-               employment_type = EXCLUDED.employment_type, description = EXCLUDED.description,
-               raw = EXCLUDED.raw, posted_at = EXCLUDED.posted_at,
-               source_urls = jobs.source_urls || EXCLUDED.source_urls,
-               status = 'new', last_error = NULL
-         WHERE jobs.status = 'extraction_failed'
+        INSERT INTO jobs (company_id, canonical_url, title, location, work_mode,
+                          employment_type, description, description_hash, posted_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT DO NOTHING
         RETURNING id
         """,
         (
             company_id,
-            source_id,
-            run_id,
             posting.url,
             posting.title,
             posting.location,
             posting.work_mode,
             posting.employment_type,
             posting.description,
-            Jsonb(posting.raw),
+            text_hash,
             posting.posted_at,
-            *_source_urls_params(posting.url, source_id),
         ),
     ).fetchone()
     if row is not None:
         job_id = row[0]
     else:
-        # The URL is already saved (a posting without a URL always inserts), so the job exists.
-        assert posting.url is not None
-        found = _job_id_for_url(conn, posting.url)
-        assert found is not None
-        job_id = found
+        job_id = _existing_job_id(conn, company_id, posting.url, text_hash, posting.location)
     _stage_posting(conn, posting, job_id, source_id, run_id)
     return row is not None
 
 
-def save_failure(
-    conn: psycopg.Connection, failure: ParseFailure, source_id: int, run_id: int
-) -> bool:
-    """Save a posting that could not be read, marked `extraction_failed` with its reason.
+def save_failure(conn: psycopg.Connection, failure: ParseFailure, run_id: int) -> None:
+    """Record a posting that could not be read, as a `failed` row in `job_fetches`.
 
-    The original data is kept in `raw`, so it can be retried later. It is also staged in
-    `job_fetches` as `failed`, one more attempt each time the same link fails again.
-
-    Returns:
-        True if saved, False if a job with the same URL already exists.
+    The original data is kept in `raw` and the reason in `last_error`, so it can be retried.
+    No job is created. Each time the same link fails again it counts one more attempt, and a
+    posting that was already read is left as it is.
     """
-    raw: Any = failure.raw
-    url = raw.get("url") if isinstance(raw, dict) else None
-    link = url if isinstance(url, str) else None
-    title = raw.get("title") if isinstance(raw, dict) else None
-    row = conn.execute(
-        """
-        INSERT INTO jobs (source_id, source_run_id, url, title, raw, status,
-                          extraction_attempts, last_error, source_urls)
-        VALUES (%s, %s, %s, %s, %s, 'extraction_failed', 1, %s, """
-        + _SOURCE_URLS_SQL
-        + """)
-        ON CONFLICT (url) DO NOTHING
-        RETURNING id
-        """,
-        (
-            source_id,
-            run_id,
-            link,
-            title if isinstance(title, str) else None,
-            Jsonb(raw),
-            failure.reason,
-            *_source_urls_params(link, source_id),
-        ),
-    ).fetchone()
-    _stage_failure(conn, failure, link, run_id)
-    return row is not None
+    _stage_failure(conn, failure, run_id)
