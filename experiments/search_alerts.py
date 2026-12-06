@@ -225,6 +225,15 @@ def _searches(row: AlertRow, *, with_b: bool) -> dict[str, dict[str, Any]]:
     return searches
 
 
+def judge_result(row: AlertRow, result: SearchResult) -> Outcome:
+    """Mark every result of a search for one row and judge the best. Pure: no network."""
+    marked = [
+        (hit, tag_hit(hit, row.company), title_matches(row.title, hit.title)) for hit in result.hits
+    ]
+    verdict, url = judge(marked)
+    return Outcome(marked, verdict, url, result.tokens)
+
+
 def run_search(
     client: httpx.Client, api_key: str, row: AlertRow, payload: dict[str, Any]
 ) -> Outcome:
@@ -233,12 +242,7 @@ def run_search(
     Raises:
         HttpError: As `search` does.
     """
-    result = search(client, api_key, payload)
-    marked = [
-        (hit, tag_hit(hit, row.company), title_matches(row.title, hit.title)) for hit in result.hits
-    ]
-    verdict, url = judge(marked)
-    return Outcome(marked, verdict, url, result.tokens)
+    return judge_result(row, search(client, api_key, payload))
 
 
 def result_records(row: AlertRow, label: str, outcome: Outcome) -> list[list[str]]:
