@@ -12,21 +12,17 @@ import httpx
 import pytest
 from find_on_careers import (
     FOUND,
+    MAX_JOIN_PAGES,
     NO_START,
     NOT_LISTED,
     NOT_VERIFIED,
     UNREADABLE,
-    Board,
     Crawl,
-    Entry,
     Fetcher,
     Job,
     Start,
-    board_of,
-    feed_url,
     html_listing,
     is_public,
-    parse_feed,
     pick,
     pick_start,
     read_search_results,
@@ -35,6 +31,9 @@ from find_on_careers import (
     unsolved_jobs,
 )
 from verify_pages import Robots
+from verify_record import RECORD_NOTE
+
+from job_scout.apply_link.boards import Entry
 
 JOB = Job("1", "arbeitnow", "Python Developer (m/f/d)", "Acme GmbH", "Hamburg")
 FILLER = "We build software for logistics. " * 20
@@ -109,149 +108,6 @@ def test_addresses_that_are_not_on_the_open_internet_are_not_public(url: str) ->
 def test_ordinary_addresses_are_public(url: str) -> None:
     """Ordinary addresses are public."""
     assert is_public(url)
-
-
-@pytest.mark.parametrize(
-    ("url", "vendor", "name"),
-    [
-        ("https://boards.greenhouse.io/acme/jobs/1", "greenhouse", "acme"),
-        ("https://job-boards.greenhouse.io/acme", "greenhouse", "acme"),
-        ("https://jobs.lever.co/acme/abc-123", "lever", "acme"),
-        ("https://jobs.ashbyhq.com/acme", "ashby", "acme"),
-        ("https://you.ashbyhq.com/perk/uuid", "ashby", "perk"),
-        ("https://jobs.smartrecruiters.com/AcmeAT/99-dev", "smartrecruiters", "AcmeAT"),
-        ("https://apply.workable.com/acme/j/ABC/", "workable", "acme"),
-        ("https://acme.recruitee.com/o/dev", "recruitee", "acme"),
-        ("https://acme.jobs.personio.de/job/5", "personio", "acme"),
-        ("https://acme.jobs.personio.com", "personio", "acme"),
-        ("https://join.com/companies/acme", "join", "acme"),
-    ],
-)
-def test_a_link_on_a_hiring_system_gives_its_board(url: str, vendor: str, name: str) -> None:
-    """A link on a hiring system gives its board."""
-    board = board_of(url)
-
-    assert board is not None
-    assert (board.vendor, board.name) == (vendor, name)
-
-
-@pytest.mark.parametrize(
-    "url",
-    [
-        "https://acme.com/careers",
-        "https://www.recruitee.com/pricing",
-        "https://join.com/companies/acme/123-job",  # one job, not the board
-        "https://join.com/jobs",
-        "https://boards.greenhouse.io/",
-        "https://jobs.lever.co/ac%20me",
-        "https://jobs.lever.co/acme.evil.com",
-        "https://api.ashbyhq.com/posting-api/job-board/x",
-        "https://a.b.jobs.personio.de/xml",
-        "https://jobs.workable.com/view/x",
-    ],
-)
-def test_other_links_and_unsafe_names_give_no_board(url: str) -> None:
-    """Other links and unsafe names give no board."""
-    assert board_of(url) is None
-
-
-def test_every_board_but_join_has_a_feed_address_built_from_its_name() -> None:
-    """Every board but join has a feed address built from its name."""
-    assert feed_url(Board("recruitee", "acme", "acme.recruitee.com")) == (
-        "https://acme.recruitee.com/api/offers/"
-    )
-    assert feed_url(Board("greenhouse", "acme", "boards.greenhouse.io")) == (
-        "https://boards-api.greenhouse.io/v1/boards/acme/jobs"
-    )
-    assert feed_url(Board("lever", "acme", "jobs.lever.co")) == (
-        "https://api.lever.co/v0/postings/acme?mode=json"
-    )
-    assert feed_url(Board("ashby", "acme", "jobs.ashbyhq.com")) == (
-        "https://api.ashbyhq.com/posting-api/job-board/acme"
-    )
-    assert feed_url(Board("workable", "acme", "apply.workable.com")) == (
-        "https://apply.workable.com/api/v1/widget/accounts/acme"
-    )
-    assert feed_url(Board("personio", "acme", "acme.jobs.personio.de")) == (
-        "https://acme.jobs.personio.de/xml"
-    )
-    assert "limit=100" in (feed_url(Board("smartrecruiters", "Acme", "x")) or "")
-    assert feed_url(Board("join", "acme", "join.com")) is None
-
-
-# ---- job lists -----------------------------------------------------------------------------
-
-
-def listing_of(vendor: str, payload: Any, name: str = "acme") -> Any:
-    """Parse a made-up answer as if `vendor` had sent it."""
-    host = {"personio": "acme.jobs.personio.de"}.get(vendor, "x.example")
-    return parse_feed(
-        Board(vendor, name, host), payload if isinstance(payload, str) else json.dumps(payload)
-    )
-
-
-FEEDS = [
-    ("recruitee", {"offers": [{"title": "Dev", "city": "Hamburg", "careers_url": "https://u/1"}]}),
-    ("greenhouse", {"jobs": [{"title": "Dev", "location": {"name": "Hamburg"}, "absolute_url": "https://u/1"}]}),
-    ("lever", [{"text": "Dev", "categories": {"location": "Hamburg"}, "hostedUrl": "https://u/1"}]),
-    ("ashby", {"jobs": [{"title": "Dev", "location": "Hamburg", "jobUrl": "https://u/1"}]}),
-    ("workable", {"jobs": [{"title": "Dev", "city": "Hamburg", "url": "https://u/1"}]}),
-]  # fmt: skip
-
-
-@pytest.mark.parametrize(("vendor", "payload"), FEEDS)
-def test_each_feed_gives_title_place_and_link(vendor: str, payload: Any) -> None:
-    """Each feed gives title place and link."""
-    assert listing_of(vendor, payload).entries == [Entry("Dev", "Hamburg", "https://u/1")]
-
-
-def test_smartrecruiters_builds_the_job_link_and_says_when_the_list_is_cut_short() -> None:
-    """Smartrecruiters builds the job link and says when the list is cut short."""
-    payload = {
-        "totalFound": 250,
-        "content": [{"id": "77", "name": "Dev", "location": {"city": "Wien"}}],
-    }
-
-    listing = listing_of("smartrecruiters", payload, name="AcmeAT")
-
-    assert listing.entries == [Entry("Dev", "Wien", "https://jobs.smartrecruiters.com/AcmeAT/77")]
-    assert listing.note == "only the first 1 of 250 jobs"
-
-
-def test_personio_reads_the_xml_list() -> None:
-    """Personio reads the xml list."""
-    xml = (
-        "<workzag-jobs><position><id>5</id><name>Dev</name><office>Berlin</office></position>"
-        "<position><id></id><name>No id</name></position></workzag-jobs>"
-    )
-
-    assert listing_of("personio", xml).entries == [
-        Entry("Dev", "Berlin", "https://acme.jobs.personio.de/job/5")
-    ]
-
-
-@pytest.mark.parametrize("vendor", [vendor for vendor, _ in FEEDS])
-@pytest.mark.parametrize("payload", [{}, {"jobs": "x", "offers": 5, "content": None}, "text", 5])
-def test_an_answer_in_the_wrong_shape_is_refused_not_a_crash(vendor: str, payload: Any) -> None:
-    """An answer in the wrong shape is refused not a crash."""
-    text = payload if isinstance(payload, str) else json.dumps(payload)
-
-    with pytest.raises(ValueError):
-        parse_feed(Board(vendor, "acme", "x.example"), text)
-
-
-def test_a_personio_answer_that_is_not_the_job_list_is_refused() -> None:
-    """A personio answer that is not the job list is refused."""
-    for text in ("<html/>", "not xml at all"):
-        with pytest.raises(ValueError):
-            listing_of("personio", text)
-
-
-def test_entries_without_a_title_or_a_link_are_dropped() -> None:
-    """Entries without a title or a link are dropped."""
-    payload = {"jobs": [{"title": "", "jobUrl": "https://u/1"}, {"title": "Dev"}, "x", None]}
-
-    assert listing_of("ashby", payload).entries == []
 
 
 # ---- ordinary pages ------------------------------------------------------------------------
@@ -478,16 +334,30 @@ def test_a_connection_error_is_a_reason_not_a_crash() -> None:
     assert fetcher.get("acme", "https://acme.com/c", feed=True).reason == "error: ConnectError"
 
 
-def test_two_answers_of_429_stop_the_run() -> None:
-    """Two answers of 429 stop the run."""
-    fetcher, _ = fetcher_for({"https://acme.com/c": (429, "slow down")})
+def test_a_site_that_answered_429_twice_is_not_asked_again_but_other_sites_are() -> None:
+    """A site that answered 429 twice is not asked again but other sites are."""
+    fetcher, server = fetcher_for(
+        {"https://acme.com/c": (429, "slow down"), "https://beta.com/c": "<html>ok</html>"}
+    )
 
     first = fetcher.get("acme", "https://acme.com/c")
-    assert not fetcher.stopped
-    fetcher.get("acme", "https://acme.com/c")
+    second = fetcher.get("acme", "https://acme.com/c")
+    third = fetcher.get("acme", "https://acme.com/c")
+    other = fetcher.get("beta", "https://beta.com/c")
 
-    assert first.reason == "rate limited (429)"
-    assert fetcher.stopped
+    assert [first.reason, second.reason, third.reason] == ["rate limited (429)"] * 3
+    assert real_asks(server).count("https://acme.com/c") == 2  # the third was not sent
+    assert other.text == "<html>ok</html>"
+
+
+def test_one_answer_of_429_does_not_block_the_site() -> None:
+    """One answer of 429 does not block the site."""
+    fetcher, server = fetcher_for({"https://acme.com/c": (429, "slow down")})
+
+    fetcher.get("acme", "https://acme.com/c")
+    fetcher.get("acme", "https://acme.com/other")
+
+    assert "https://acme.com/other" in real_asks(server)
 
 
 def test_a_feed_may_be_far_bigger_than_a_page() -> None:
@@ -543,6 +413,19 @@ def test_a_job_on_a_known_board_is_found_through_its_feed_and_its_page_verified(
     assert row["found_url"] == "https://jobs.lever.co/acme/1"
     assert (row["entries"], row["title_hits"], row["city_ok"]) == (2, 1, True)
     assert real_asks(server) == [LEVER, "https://jobs.lever.co/acme/1"]
+
+
+def test_a_smartrecruiters_board_is_read_as_a_page_and_its_api_is_never_asked() -> None:
+    """A smartrecruiters board is read as a page and its api is never asked."""
+    board = "https://jobs.smartrecruiters.com/AcmeAT"
+    fetcher, server = fetcher_for(
+        {board: '<a href="https://jobs.smartrecruiters.com/AcmeAT/9-x">Cook</a>'}
+    )
+
+    [row] = search_company(fetcher, "acme", Start(board, "board"), [JOB])
+
+    assert row["route"] == "page links"
+    assert not [url for url in server.asked if "api.smartrecruiters.com" in url]
 
 
 def test_a_job_that_is_not_on_the_board_is_not_listed() -> None:
@@ -803,6 +686,24 @@ def test_only_the_jobs_that_were_not_verified_are_looked_for(tmp_path: Path) -> 
     ]
 
 
+def test_a_job_keeps_the_board_address_of_its_rows_and_an_old_file_has_none(
+    tmp_path: Path,
+) -> None:
+    """A job keeps the board address of its rows and an old file has none."""
+    new = tmp_path / "arbeitnow_rows.csv"
+    new.write_text(
+        "linkedin_job_id,title,company,city,board_url\n"
+        "a1,T1,C1,X, https://www.arbeitnow.com/jobs/companies/c1/t1 \n"
+        "a2,T2,C2,Y,\n",
+        encoding="utf-8",
+    )
+    old = write_rows(tmp_path / "linkedin_rows.csv", [("l1", "T3", "C3", "Z")])
+
+    jobs = unsolved_jobs([new, old], set())
+
+    assert [j.board_url for j in jobs] == ["https://www.arbeitnow.com/jobs/companies/c1/t1", "", ""]
+
+
 def test_the_search_table_is_read_by_company_in_rank_order(tmp_path: Path) -> None:
     """The search table is read by company in rank order."""
     path = tmp_path / "careers_results.csv"
@@ -836,3 +737,323 @@ def test_the_summary_counts_outcomes_and_the_new_total() -> None:
     assert f"1  {NO_START}" in text
     assert "lever feed" in text
     assert "verified jobs: 65 of 139 before, 66 of 139 with this step" in text
+
+
+def test_the_source_of_a_job_is_the_name_of_its_rows_file(tmp_path: Path) -> None:
+    """The source of a job is the name of its rows file."""
+    himalayas = write_rows(tmp_path / "himalayas_rows.csv", [("hi1", "T1", "C1", "Remote")])
+    other = write_rows(tmp_path / "alerts.csv", [("x1", "T2", "C2", "Wien")])
+
+    jobs = unsolved_jobs([himalayas, other], set())
+
+    assert [(j.origin, j.id) for j in jobs] == [("himalayas", "hi1"), ("linkedin", "x1")]
+
+
+# ---- the job's own record as a second chance ------------------------------------------------
+
+GH_BOARD = Start("https://job-boards.greenhouse.io/acme", "board")
+GH_FEED = "https://boards-api.greenhouse.io/v1/boards/acme/jobs"
+GH_JOB_PAGE = "https://careers.example/job?gh_jid=77"
+GH_RECORD = "https://boards-api.greenhouse.io/v1/boards/acme/jobs/77"
+WK_BOARD = Start("https://apply.workable.com/acme", "board")
+WK_FEED = "https://apply.workable.com/api/v1/widget/accounts/acme"
+WK_JOB_PAGE = "https://apply.workable.com/j/AB12"
+WK_RECORD = "https://apply.workable.com/api/v2/accounts/acme/jobs/AB12"
+JAVASCRIPT_PAGE = "<html><body><div id='root'></div></body></html>"
+
+
+def gh_feed(job_id: object = 77) -> str:
+    """A made-up Greenhouse job list with the one job."""
+    job = {"id": job_id, "title": "Python Developer", "absolute_url": GH_JOB_PAGE}
+    return json.dumps({"jobs": [job | {"location": {"name": "Hamburg"}}]})
+
+
+def gh_record(company: str = "Acme", title: str = "Python Developer") -> str:
+    """A made-up Greenhouse job record."""
+    return json.dumps(
+        {"title": title, "company_name": company, "location": {"name": "Hamburg"}, "content": "x"}
+    )
+
+
+def wk_feed(shortcode: object = "AB12") -> str:
+    """A made-up Workable job list with the one job."""
+    job = {"title": "Python Developer", "city": "Hamburg", "url": WK_JOB_PAGE}
+    return json.dumps({"jobs": [job | {"shortcode": shortcode}]})
+
+
+def wk_record(
+    state: str = "published", text: str = "<p>Acme builds logistics software.</p>"
+) -> str:
+    """A made-up Workable job record."""
+    return json.dumps(
+        {"title": "Python Developer", "state": state, "location": {"city": "Hamburg"},
+         "description": text, "requirements": ""}
+    )  # fmt: skip
+
+
+def run_greenhouse(pages: dict[str, Any], cap: int = 6) -> tuple[dict, Server]:
+    """Search the made-up Greenhouse board for JOB. Returns the row and the fake internet."""
+    fetcher, server = fetcher_for({GH_FEED: gh_feed()} | pages, cap=cap)
+    [row] = search_company(fetcher, "acme", GH_BOARD, [JOB])
+    return row, server
+
+
+def test_a_page_drawn_by_javascript_is_verified_by_the_record() -> None:
+    """A page drawn by JavaScript is verified by the record."""
+    row, _ = run_greenhouse({GH_JOB_PAGE: JAVASCRIPT_PAGE, GH_RECORD: gh_record()})
+
+    assert row["outcome"] == FOUND
+    assert row["found_url"] == GH_JOB_PAGE  # the company's page is still the link
+    assert row["page_verdict"].startswith("VERIFIED")
+    assert row["note"].startswith(RECORD_NOTE)
+    assert "nothing readable" in row["note"]  # what the page said is kept
+    assert row["apply_methods"] == ""  # a record says nothing about how to apply
+
+
+def test_a_page_that_only_part_matches_is_verified_by_the_record() -> None:
+    """A page that only part matches is verified by the record."""
+    page = job_page(company="Someone Else")  # right job, but the company is not named
+    row, _ = run_greenhouse({GH_JOB_PAGE: page, GH_RECORD: gh_record()})
+
+    assert (row["outcome"], row["note"].startswith(RECORD_NOTE)) == (FOUND, True)
+
+
+def test_a_page_that_did_not_open_is_verified_by_the_record() -> None:
+    """A page that did not open is verified by the record."""
+    row, _ = run_greenhouse({GH_JOB_PAGE: (403, "no"), GH_RECORD: gh_record()})
+
+    assert (row["outcome"], "HTTP 403" in row["note"]) == (FOUND, True)
+
+
+def test_a_page_that_verifies_is_enough_and_the_record_is_not_asked() -> None:
+    """A page that verifies is enough and the record is not asked."""
+    row, server = run_greenhouse({GH_JOB_PAGE: job_page(), GH_RECORD: gh_record()})
+
+    assert (row["outcome"], row["note"]) == (FOUND, "")
+    assert GH_RECORD not in server.asked
+
+
+def test_a_record_of_another_company_does_not_rescue_the_page() -> None:
+    """A record of another company does not rescue the page."""
+    row, _ = run_greenhouse({GH_JOB_PAGE: JAVASCRIPT_PAGE, GH_RECORD: gh_record("Other Co")})
+
+    assert (row["outcome"], row["note"]) == (NOT_VERIFIED, "")
+    assert "nothing readable" in row["page_verdict"]
+
+
+def test_a_closed_job_has_no_record_so_the_page_verdict_stands() -> None:
+    """A closed job has no record so the page verdict stands."""
+    row, server = run_greenhouse({GH_JOB_PAGE: JAVASCRIPT_PAGE})  # the record answers 404
+
+    assert row["outcome"] == NOT_VERIFIED
+    assert GH_RECORD in server.asked
+
+
+def test_the_record_counts_against_the_companys_request_cap() -> None:
+    """The record counts against the company's request cap."""
+    row, server = run_greenhouse(
+        {GH_JOB_PAGE: JAVASCRIPT_PAGE, GH_RECORD: gh_record()}, cap=2
+    )  # the list and the page use both
+
+    assert row["outcome"] == NOT_VERIFIED
+    assert GH_RECORD not in server.asked
+
+
+def test_a_system_without_records_does_not_ask_for_one() -> None:
+    """A system without records does not ask for one."""
+    feed = json.dumps([{"text": "Python Developer", "hostedUrl": "https://jobs.lever.co/acme/1"}])
+    fetcher, server = fetcher_for({LEVER: feed, "https://jobs.lever.co/acme/1": JAVASCRIPT_PAGE})
+
+    [row] = search_company(fetcher, "acme", Start("https://jobs.lever.co/acme", "board"), [JOB])
+
+    assert row["outcome"] == NOT_VERIFIED
+    assert len(real_asks(server)) == 2  # the list and the page, nothing more
+
+
+def test_a_workable_job_is_verified_by_its_record_when_the_text_names_the_company() -> None:
+    """A Workable job is verified by its record when the text names the company."""
+    pages = {WK_FEED: wk_feed(), WK_JOB_PAGE: JAVASCRIPT_PAGE, WK_RECORD: wk_record()}
+    fetcher, _ = fetcher_for(pages)
+
+    [row] = search_company(fetcher, "acme", WK_BOARD, [JOB])
+
+    assert (row["outcome"], row["found_url"]) == (FOUND, WK_JOB_PAGE)
+
+
+def test_a_workable_job_that_is_no_longer_published_is_not_verified() -> None:
+    """A Workable job that is no longer published is not verified."""
+    pages = {WK_FEED: wk_feed(), WK_JOB_PAGE: JAVASCRIPT_PAGE, WK_RECORD: wk_record("closed")}
+    fetcher, _ = fetcher_for(pages)
+
+    [row] = search_company(fetcher, "acme", WK_BOARD, [JOB])
+
+    assert row["outcome"] == NOT_VERIFIED
+
+
+def test_a_record_that_robots_txt_disallows_is_not_asked() -> None:
+    """A record that robots.txt disallows is not asked."""
+    robots = "User-agent: *\nDisallow: /"
+    row, server = run_greenhouse(
+        {
+            GH_JOB_PAGE: JAVASCRIPT_PAGE,
+            GH_RECORD: gh_record(),
+            "https://boards-api.greenhouse.io/robots.txt": robots,
+        }
+    )
+
+    assert row["outcome"] == NOT_VERIFIED
+    assert GH_RECORD not in server.asked
+
+
+# ---- JOIN boards are shown a few jobs at a time --------------------------------------------
+
+JOIN_BOARD = "https://join.com/companies/acme"
+
+
+def join_page(number: int, count: int, *jobs: tuple[str, str]) -> str:
+    """A made-up JOIN company page: its jobs as (title, path under the company) and its paging."""
+    paging = (
+        f'{{"pagination":{{"page":{number},"pageCount":{count},"pageSize":5,"total":{count * 5}}}}}'
+    )
+    body = "".join(f'<a href="/companies/acme/{path}">{title}</a>' for title, path in jobs)
+    return f"<html><body>{body}<script>var state = {paging};</script></body></html>"
+
+
+def test_the_first_page_of_a_join_board_leads_to_the_others() -> None:
+    """The first page of a JOIN board leads to the others."""
+    listing = html_listing(JOIN_BOARD, join_page(1, 3, ("Cook", "1-cook")), set())
+
+    assert listing.follow == [f"{JOIN_BOARD}?page=2", f"{JOIN_BOARD}?page=3"]
+    assert listing.note == ""
+
+
+def test_a_join_board_with_one_page_or_a_later_page_leads_nowhere() -> None:
+    """A JOIN board with one page or a later page leads nowhere."""
+    assert html_listing(JOIN_BOARD, join_page(1, 1), set()).follow == []
+    assert html_listing(f"{JOIN_BOARD}?page=2", join_page(2, 3), set()).follow == []
+
+
+def test_a_page_that_is_not_a_join_board_is_not_paged() -> None:
+    """A page that is not a JOIN board is not paged."""
+    elsewhere = html_listing("https://acme.example/careers", join_page(1, 3), set())
+
+    assert elsewhere.follow == []
+
+
+def test_a_join_board_without_paging_data_leads_nowhere() -> None:
+    """A JOIN board without paging data leads nowhere."""
+    assert html_listing(JOIN_BOARD, links(("/x", "x")), set()).follow == []
+
+
+def test_a_big_join_board_is_cut_at_the_page_limit_and_says_so() -> None:
+    """A big JOIN board is cut at the page limit and says so."""
+    listing = html_listing(f"{JOIN_BOARD}?x=1", join_page(1, 40), set())
+
+    assert listing.follow == [f"{JOIN_BOARD}?page={n}" for n in range(2, MAX_JOIN_PAGES + 1)]
+    assert f"{MAX_JOIN_PAGES}" in listing.note
+    assert "40" in listing.note
+
+
+def test_a_job_on_the_third_page_of_a_join_board_is_found() -> None:
+    """A job on the third page of a JOIN board is found."""
+    job_path = "9-python-developer"
+    pages = {
+        JOIN_BOARD: join_page(1, 3, ("Cook", "1-cook")),
+        f"{JOIN_BOARD}?page=2": join_page(2, 3, ("Baker", "2-baker")),
+        f"{JOIN_BOARD}?page=3": join_page(3, 3, ("Python Developer", job_path)),
+        f"{JOIN_BOARD}/{job_path}": job_page(),
+    }
+    fetcher, server = fetcher_for(pages)
+
+    [row] = search_company(fetcher, "acme", Start(JOIN_BOARD, "board"), [JOB])
+
+    assert (row["outcome"], row["found_url"]) == (FOUND, f"{JOIN_BOARD}/{job_path}")
+    assert len(real_asks(server)) == 4  # three pages and the job's page
+
+
+def test_each_page_of_a_join_board_is_read_once() -> None:
+    """Each page of a JOIN board is read once."""
+    pages = {
+        JOIN_BOARD: join_page(1, 3, ("Cook", "1-cook")),
+        f"{JOIN_BOARD}?page=2": join_page(2, 3, ("Baker", "2-baker")),
+        f"{JOIN_BOARD}?page=3": join_page(3, 3, ("Chef", "3-chef")),
+    }
+    fetcher, server = fetcher_for(pages)
+
+    [row] = search_company(fetcher, "acme", Start(JOIN_BOARD, "board"), [JOB])
+
+    assert row["outcome"] == NOT_LISTED
+    assert sorted(real_asks(server)) == sorted(pages)
+
+
+def test_a_cut_join_board_says_so_in_the_notes_of_a_job_not_found() -> None:
+    """A cut JOIN board says so in the notes of a job not found."""
+    pages = {JOIN_BOARD: join_page(1, 40, ("Cook", "1-cook"))}
+    fetcher, _ = fetcher_for(pages)
+
+    [row] = search_company(fetcher, "acme", Start(JOIN_BOARD, "board"), [JOB])
+
+    assert "40 pages" in row["note"]
+
+
+# ---- SmartRecruiters pages -----------------------------------------------------------------
+
+SR_START = Start("https://careers.smartrecruiters.com/acme", "board")
+
+
+def test_a_smartrecruiters_company_sent_to_its_own_site_is_read_there() -> None:
+    """A SmartRecruiters company sent to its own site is read there."""
+    own = "https://jobs.acme.example/en"
+    pages = {
+        SR_START.url: (302, "", {"location": own}),
+        own: links(("/en/job/1", "Python Developer")),
+        "https://jobs.acme.example/en/job/1": job_page(),
+    }
+    fetcher, _ = fetcher_for(pages)
+
+    [row] = search_company(fetcher, "acme", SR_START, [JOB])
+
+    assert row["outcome"] == FOUND
+
+
+def test_a_made_up_smartrecruiters_company_is_sent_to_the_front_page_and_read_as_no_board() -> None:
+    """A made-up SmartRecruiters company is sent to the front page and read as no board."""
+    front = "https://jobs.smartrecruiters.com/"
+    pages = {
+        SR_START.url: (302, "", {"location": front}),
+        front: links(("/a", "Search jobs"), ("/b", "Python Developer")),
+    }
+    fetcher, _ = fetcher_for(pages)
+
+    [row] = search_company(fetcher, "acme", SR_START, [JOB])
+
+    assert (row["outcome"], row["entries"]) == (UNREADABLE, 0)
+    assert "no such board" in row["note"]
+
+
+def test_the_front_page_is_only_a_dead_end_for_smartrecruiters_not_for_another_site() -> None:
+    """The front page is only a dead end for SmartRecruiters not for another site."""
+    pages = {
+        SR_START.url: (302, "", {"location": "https://careers.acme.example/"}),
+        "https://careers.acme.example/": links(("/job/1", "Python Developer")),
+        "https://careers.acme.example/job/1": job_page(),
+    }
+    fetcher, _ = fetcher_for(pages)
+
+    [row] = search_company(fetcher, "acme", SR_START, [JOB])
+
+    assert row["outcome"] == FOUND  # a company's own site root is a real page
+
+
+def test_links_of_a_page_that_was_redirected_are_read_against_where_it_ended_up() -> None:
+    """Links of a page that was redirected are read against where it ended up."""
+    pages = {
+        "https://acme.example/careers": (302, "", {"location": "https://jobs.acme.example/en"}),
+        "https://jobs.acme.example/en": links(("/en/job/1", "Python Developer")),
+        "https://jobs.acme.example/en/job/1": job_page(),
+    }
+    fetcher, _ = fetcher_for(pages)
+
+    [row] = search_company(fetcher, "acme", Start("https://acme.example/careers", "careers"), [JOB])
+
+    assert (row["outcome"], row["found_url"]) == (FOUND, "https://jobs.acme.example/en/job/1")

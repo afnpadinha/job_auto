@@ -13,16 +13,23 @@ import pytest
 from check_mailbox import MailboxError
 from find_on_careers import FOUND, NO_START, NOT_LISTED, Job
 from fresh_arbeitnow_rows import API_URL
+from himalayas_rows import HIMALAYAS_URL
 from run_chain import (
     CHAIN_FIELDS,
     NOT_LOOKED_FOR,
     NOT_MEASURED,
+    PAGE_KINDS,
     SOLVED_BY_CAREERS,
+    SOLVED_BY_GUESS,
+    SOLVED_BY_HOP,
     SOLVED_BY_SEARCH,
     Inputs,
     Progress,
     chain_report,
     chain_rows,
+    check_page,
+    origins,
+    page_kind,
     prepare,
     read_jobs,
     read_table,
@@ -35,6 +42,8 @@ from run_chain import (
 )
 from search_alerts import Hit, SearchResult
 from test_find_on_careers import Server, job_page, lever_list
+from verify_pages import Robots, SiteLimits
+from verify_record import RECORD_NOTE
 
 from job_scout.http import HttpError
 from job_scout.sources.linkedin import AlertJob
@@ -115,10 +124,15 @@ def folder_with_rows(tmp_path: Path, rows: str = ROWS) -> Path:
     return folder
 
 
-def run_set(folder: Path, search: FakeSearch | None, pages: dict[str, Any] | None = None) -> tuple:
+def run_set(
+    folder: Path,
+    search: FakeSearch | None,
+    pages: dict[str, Any] | None = None,
+    guess: bool = False,
+) -> tuple:
     """Run the chain with no waiting. Returns (exit code, the fake internet)."""
     page_client, fetch_client, server = clients(PAGES if pages is None else pages)
-    code = run(folder, search, page_client, fetch_client, pause=0)
+    code = run(folder, search, page_client, fetch_client, pause=0, guess=guess)
     return code, server
 
 
@@ -172,10 +186,11 @@ def test_every_step_leaves_its_table(tmp_path: Path) -> None:
     run_set(folder, FakeSearch(ANSWERS))
 
     for name in (
-        "arbeitnow_results.csv", "linkedin_results.csv", "page_results.csv",
+        "arbeitnow_results.csv", "page_results.csv",
         "careers_results.csv", "found_results.csv", "chain_results.csv",
     ):  # fmt: skip
         assert (folder / name).exists(), name
+    assert not (folder / "linkedin_results.csv").exists()  # no LinkedIn rows, no table for them
     assert list(folder.glob("*.partial.jsonl")) == []
 
 
@@ -199,7 +214,7 @@ def test_redo_runs_everything_again(tmp_path: Path) -> None:
     search = FakeSearch(ANSWERS)
     page_client, fetch_client, _ = clients(PAGES)
 
-    code = run(folder, search, page_client, fetch_client, redo=True, pause=0)
+    code = run(folder, search, page_client, fetch_client, redo=True, pause=0, guess=False)
 
     assert code == 0
     assert len(search.queries) == 5
@@ -274,30 +289,82 @@ def test_a_limit_in_the_careers_search_stops_there_and_goes_on_later(tmp_path: P
     assert search.careers_calls() == ["Gamma careers"]
 
 
-def test_two_429_from_the_pages_stop_the_page_check(tmp_path: Path) -> None:
-    """Two 429 from the pages stop the page check."""
+LEVER_ANSWERS = {
+    "Python": [hit(ACME_PAGE, "Python Developer - Acme")],
+    "Data": [hit("https://jobs.lever.co/beta/2", "Data Engineer - Beta")],
+    "Cook": [hit("https://jobs.lever.co/gamma/3", "Cook - Gamma")],
+}
+
+
+def test_a_429_from_one_page_does_not_stop_the_page_check(tmp_path: Path) -> None:
+    """A 429 from one page does not stop the page check."""
     folder = folder_with_rows(tmp_path)
-    answers = {
-        "Python": [hit(ACME_PAGE, "Python Developer - Acme")],
-        "Data": [hit("https://jobs.lever.co/beta/2", "Data Engineer - Beta")],
-        "Cook": [hit("https://jobs.lever.co/gamma/3", "Cook - Gamma")],
+    pages = PAGES | {"https://jobs.lever.co/beta/2": (429, "slow down")}
+
+    code, _ = run_set(
+        folder,
+        FakeSearch(LEVER_ANSWERS),
+        pages
+        | {"https://jobs.lever.co/gamma/3": job_page(title="Cook", city="Wien", company="Gamma")},
+    )
+
+    assert code == 0
+    pages_table = {row["id"]: row["verdict"] for row in read_table(folder / "page_results.csv")}
+    assert pages_table["an002"] == "rate limited"
+    assert pages_table["an001"].startswith("VERIFIED")
+    assert pages_table["an003"].startswith("VERIFIED")  # the page after the 429 was still checked
+
+
+def test_a_site_that_answered_429_twice_is_not_asked_for_its_other_pages(tmp_path: Path) -> None:
+    """A site that answered 429 twice is not asked for its other pages."""
+    folder = folder_with_rows(tmp_path)
+    limited = {
+        url: (429, "slow")
+        for url in (ACME_PAGE, "https://jobs.lever.co/beta/2", "https://jobs.lever.co/gamma/3")
     }
-    pages = {url: (429, "slow down") for url in (ACME_PAGE, "https://jobs.lever.co/beta/2")}
 
-    code, _ = run_set(folder, FakeSearch(answers), pages)
+    code, server = run_set(folder, FakeSearch(LEVER_ANSWERS), limited)
 
-    assert code == 1
-    assert not (folder / "page_results.csv").exists()
-    assert (folder / "page_check.partial.jsonl").exists()
+    assert code == 0
+    asked = [
+        url
+        for url in server.asked
+        if url.startswith("https://jobs.lever.co/")
+        and "/robots" not in url
+        and "postings" not in url
+    ]
+    assert len(asked) == 2  # the third page of the same site was not requested
+    verdicts = {row["id"]: row["verdict"] for row in read_table(folder / "page_results.csv")}
+    assert set(verdicts.values()) == {"rate limited"}
+
+
+def test_a_429_page_is_not_saved_as_done_so_a_cut_run_asks_it_again(tmp_path: Path) -> None:
+    """A 429 page is not saved as done so a cut run asks it again."""
+    folder = folder_with_rows(tmp_path)
+    pages = PAGES | {"https://jobs.lever.co/beta/2": (429, "slow down")}
+    seen: list[str] = []
+
+    def cut(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if "gamma" in str(request.url):
+            raise RuntimeError("the run is cut")
+        return Server(pages)(request)
+
+    client = httpx.Client(transport=httpx.MockTransport(cut), follow_redirects=True)
+    prepare_steps = FakeSearch(LEVER_ANSWERS)
+    with pytest.raises(RuntimeError):
+        run(folder, prepare_steps, client, client, pause=0, guess=False)
+
+    saved = (folder / "page_check.partial.jsonl").read_text(encoding="utf-8")
+    assert "an001" in saved
+    assert "an002" not in saved
 
 
 # ---- preparing a data set ------------------------------------------------------------------
 
 
-def test_the_row_files_are_copied_in_and_a_missing_origin_gets_an_empty_file(
-    tmp_path: Path,
-) -> None:
-    """The row files are copied in and a missing origin gets an empty file."""
+def test_the_row_files_are_copied_in(tmp_path: Path) -> None:
+    """The row files are copied in."""
     source = tmp_path / "given.csv"
     source.write_text(ROWS, encoding="utf-8")
     folder = tmp_path / "set"
@@ -305,10 +372,30 @@ def test_the_row_files_are_copied_in_and_a_missing_origin_gets_an_empty_file(
     prepare(folder, source, None)
 
     assert (folder / "arbeitnow_rows.csv").read_text(encoding="utf-8") == ROWS
+    assert len(read_jobs(folder)) == 3
+
+
+def test_with_no_rows_at_all_arbeitnow_and_linkedin_get_empty_files(tmp_path: Path) -> None:
+    """With no rows at all Arbeitnow and LinkedIn get empty files."""
+    folder = tmp_path / "set"
+
+    prepare(folder, None, None)
+
+    assert origins(folder) == ["arbeitnow", "linkedin"]
     assert (folder / "linkedin_rows.csv").read_text(encoding="utf-8").strip() == (
         "linkedin_job_id,title,company,city"
     )
-    assert len(read_jobs(folder)) == 3
+
+
+def test_a_folder_that_holds_another_sources_rows_gets_no_empty_files(tmp_path: Path) -> None:
+    """A folder that holds another source's rows gets no empty files."""
+    folder = tmp_path / "set"
+    folder.mkdir()
+    (folder / "himalayas_rows.csv").write_text(HIMALAYAS_ROWS, encoding="utf-8")
+
+    prepare(folder, None, None)
+
+    assert origins(folder) == ["himalayas"]
 
 
 def test_a_second_prepare_does_not_change_the_jobs_of_the_first(tmp_path: Path) -> None:
@@ -526,8 +613,23 @@ def test_the_row_files_of_both_origins_are_read(tmp_path: Path, origin: str) -> 
 
 # ---- everything in one command -------------------------------------------------------------
 
-NEW_POSTING = {"title": "Rust Engineer", "company_name": "Delta", "location": "Kiel", "slug": "r"}
-OLD_POSTING = {"title": "Python Developer", "company_name": "Acme", "location": "Hamburg"}
+ENGLISH = (
+    "<p>We are looking for an experienced engineer to join our team and build reliable software "
+    "for our customers. You will work with a friendly team and write clean, tested code.</p>"
+)
+GERMAN = (
+    "<p>Wir suchen einen erfahrenen Entwickler für unser Team, der gemeinsam mit unseren Kunden "
+    "zuverlässige Software entwickelt. Wir bieten ein flexibles Arbeitsumfeld und viele "
+    "Vorteile.</p>"
+)
+NEW_POSTING = {
+    "title": "Rust Engineer", "company_name": "Delta", "location": "Kiel", "slug": "r",
+    "description": ENGLISH,
+}  # fmt: skip
+OLD_POSTING = {
+    "title": "Python Developer", "company_name": "Acme", "location": "Hamburg",
+    "description": ENGLISH,
+}  # fmt: skip
 NEW_PAGE = "https://jobs.lever.co/delta/1"
 ALL_ANSWERS = ANSWERS | {"Rust Engineer": [hit(NEW_PAGE, "Rust Engineer - Delta")]}
 ALL_PAGES = PAGES | {
@@ -576,7 +678,7 @@ def everything(
         inputs=inputs or earlier_run(tmp_path),
         chain_dir=chain_dir,
         pause=0,
-        **options,
+        **({"guess": False} | options),
     )
     return code, server, chain_dir
 
@@ -777,3 +879,733 @@ def test_running_all_again_keeps_the_alert_jobs_of_the_first_run(tmp_path: Path)
 
     assert calls == [1]  # the mailbox was read once
     assert [job.id for job in read_jobs(chain_dir / "new") if job.origin == "linkedin"] == ["201"]
+
+
+# ---- any source ----------------------------------------------------------------------------
+
+HIMALAYAS_ROWS = (
+    "linkedin_job_id,title,company,city\n"
+    'hi001,Python Developer,Acme,"Spain, Chile"\n'
+    "hi002,Data Engineer,Beta,Remote\n"
+)
+
+
+def himalayas_folder(tmp_path: Path, *, with_arbeitnow: bool = False) -> Path:
+    """A data set folder with Himalayas rows put in directly, and Arbeitnow rows if asked."""
+    folder = tmp_path / "remote"
+    folder.mkdir()
+    (folder / "himalayas_rows.csv").write_text(HIMALAYAS_ROWS, encoding="utf-8")
+    if with_arbeitnow:
+        (folder / "arbeitnow_rows.csv").write_text(ROWS, encoding="utf-8")
+    return folder
+
+
+def test_the_sources_are_the_rows_files_of_the_folder_arbeitnow_and_linkedin_first(
+    tmp_path: Path,
+) -> None:
+    """The sources are the rows files of the folder Arbeitnow and LinkedIn first."""
+    for name in ("zeta_rows.csv", "himalayas_rows.csv", "linkedin_rows.csv", "arbeitnow_rows.csv"):
+        (tmp_path / name).write_text(HIMALAYAS_ROWS, encoding="utf-8")
+    (tmp_path / "page_results.csv").write_text("x", encoding="utf-8")
+    (tmp_path / "himalayas_results.csv").write_text("x", encoding="utf-8")
+
+    assert origins(tmp_path) == ["arbeitnow", "linkedin", "himalayas", "zeta"]
+
+
+def test_a_folder_with_only_himalayas_rows_goes_through_every_step(tmp_path: Path) -> None:
+    """A folder with only Himalayas rows goes through every step."""
+    folder = himalayas_folder(tmp_path)
+
+    code, _ = run_set(folder, FakeSearch(ANSWERS))
+
+    assert code == 0
+    assert (folder / "himalayas_results.csv").exists()
+    assert not (folder / "arbeitnow_results.csv").exists()
+    lines = {row["id"]: row for row in read_table(folder / "chain_results.csv")}
+    assert {row["origin"] for row in lines.values()} == {"himalayas"}
+    assert lines["hi001"]["solved_by"] == SOLVED_BY_SEARCH
+    assert lines["hi002"]["solved_by"] == SOLVED_BY_CAREERS
+
+
+def test_the_same_id_in_two_sources_is_two_jobs(tmp_path: Path) -> None:
+    """The same id in two sources is two jobs."""
+    folder = himalayas_folder(tmp_path)
+    (folder / "arbeitnow_rows.csv").write_text(
+        "linkedin_job_id,title,company,city\nhi001,Cook,Gamma,Wien\n", encoding="utf-8"
+    )
+
+    run_set(folder, FakeSearch(ANSWERS))
+
+    lines = read_table(folder / "chain_results.csv")
+    assert sorted((row["origin"], row["id"]) for row in lines) == [
+        ("arbeitnow", "hi001"),
+        ("himalayas", "hi001"),
+        ("himalayas", "hi002"),
+    ]
+
+
+def test_the_report_has_a_line_for_each_source_and_none_for_a_source_no_data_set_has(
+    tmp_path: Path,
+) -> None:
+    """The report has a line for each source and none for a source no data set has."""
+    folder = himalayas_folder(tmp_path, with_arbeitnow=True)
+    run_set(folder, FakeSearch(ANSWERS))
+
+    shown = report({"remote": read_table(folder / "chain_results.csv")})
+
+    assert "   arbeitnow" in shown and "   himalayas" in shown
+    assert "   linkedin" not in shown
+    assert shown.index("   arbeitnow") < shown.index("   himalayas")
+
+
+def test_a_trial_takes_the_first_jobs_of_every_source(tmp_path: Path) -> None:
+    """A trial takes the first jobs of every source."""
+    folder = himalayas_folder(tmp_path, with_arbeitnow=True)
+
+    jobs = read_jobs(folder, 1)
+
+    assert [(job.origin, job.id) for job in jobs] == [
+        ("arbeitnow", "an001"),
+        ("himalayas", "hi001"),
+    ]
+
+
+# ---- Himalayas in the one command ----------------------------------------------------------
+
+ELIXIR_PAGE = "https://jobs.lever.co/epsilon/1"
+
+
+def himalayas_job(title: str, company: str) -> dict[str, Any]:
+    """A Himalayas job as the API gives it."""
+    return {
+        "title": title,
+        "companyName": company,
+        "locationRestrictions": ["Spain"],
+        "parentCategories": ["Developer"],
+        "description": ENGLISH,
+    }
+
+
+HIMALAYAS_ANSWER = json.dumps(
+    {
+        "jobs": [
+            himalayas_job("Python Developer", "Acme"),  # already in the old data
+            himalayas_job("Elixir Engineer", "Epsilon"),
+            himalayas_job("Zig Engineer", "Zeta"),
+        ],
+        "nextCursor": None,
+    }
+)
+WITH_HIMALAYAS = ALL_PAGES | {
+    f"{HIMALAYAS_URL}?limit=20": HIMALAYAS_ANSWER,
+    ELIXIR_PAGE: job_page(title="Elixir Engineer", city="Spain", company="Epsilon"),
+}
+WITH_HIMALAYAS_ANSWERS = ALL_ANSWERS | {
+    "Elixir Engineer": [hit(ELIXIR_PAGE, "Elixir Engineer - Epsilon")]
+}
+
+
+def himalayas_rows_of(chain_dir: Path) -> list[dict[str, str]]:
+    """The Himalayas rows of the new data set."""
+    return read_table(chain_dir / "new" / "himalayas_rows.csv")
+
+
+def test_all_adds_himalayas_jobs_to_the_new_data_but_not_the_ones_the_old_data_has(
+    tmp_path: Path,
+) -> None:
+    """All adds Himalayas jobs to the new data but not the ones the old data has."""
+    _, _, chain_dir = everything(tmp_path, FakeSearch(WITH_HIMALAYAS_ANSWERS), pages=WITH_HIMALAYAS)
+
+    assert [row["title"] for row in himalayas_rows_of(chain_dir)] == [
+        "Elixir Engineer",
+        "Zig Engineer",
+    ]
+    lines = {(r["origin"], r["id"]): r for r in read_table(chain_dir / "new" / "chain_results.csv")}
+    assert lines[("himalayas", "hi001")]["solved_by"] == SOLVED_BY_SEARCH
+
+
+def test_himalayas_gets_a_line_in_the_report(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Himalayas gets a line in the report."""
+    everything(tmp_path, FakeSearch(WITH_HIMALAYAS_ANSWERS), pages=WITH_HIMALAYAS)
+
+    assert "   himalayas" in capsys.readouterr().out
+
+
+def test_with_skip_himalayas_nothing_is_asked_of_himalayas(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """With skip himalayas nothing is asked of Himalayas."""
+    _, server, chain_dir = everything(
+        tmp_path, FakeSearch(WITH_HIMALAYAS_ANSWERS), pages=WITH_HIMALAYAS, himalayas=False
+    )
+
+    assert not any(url.startswith(HIMALAYAS_URL) for url in server.asked)
+    assert not (chain_dir / "new" / "himalayas_rows.csv").exists()
+    assert "Himalayas is left out of the new data (--skip-himalayas)" in capsys.readouterr().out
+
+
+def test_if_himalayas_does_not_answer_it_is_left_out_and_the_rest_runs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """If Himalayas does not answer it is left out and the rest runs."""
+    pages = WITH_HIMALAYAS | {f"{HIMALAYAS_URL}?limit=20": (500, "down")}
+
+    code, _, chain_dir = everything(tmp_path, FakeSearch(WITH_HIMALAYAS_ANSWERS), pages=pages)
+
+    assert code == 0
+    assert not (chain_dir / "new" / "himalayas_rows.csv").exists()
+    assert (chain_dir / "new" / "chain_results.csv").exists()
+    assert "Himalayas is left out of the new data: it did not answer" in capsys.readouterr().out
+
+
+def test_running_all_again_does_not_fetch_himalayas_again_or_say_it_failed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Running all again does not fetch Himalayas again or say it failed."""
+    inputs = earlier_run(tmp_path)
+    everything(tmp_path, FakeSearch(WITH_HIMALAYAS_ANSWERS), inputs=inputs, pages=WITH_HIMALAYAS)
+    capsys.readouterr()
+
+    _, server, _ = everything(
+        tmp_path, FakeSearch(WITH_HIMALAYAS_ANSWERS), inputs=inputs, pages=WITH_HIMALAYAS
+    )
+
+    assert not any(url.startswith(HIMALAYAS_URL) for url in server.asked)
+    assert "Himalayas is left out" not in capsys.readouterr().out
+
+
+def test_himalayas_is_fetched_on_a_second_run_even_when_the_alert_rows_already_exist(
+    tmp_path: Path,
+) -> None:
+    """Himalayas is fetched on a second run even when the alert rows already exist."""
+    inputs = earlier_run(tmp_path)
+    alerts = lambda: [AlertJob("222", "Cook", "Gamma", "Wien")]  # noqa: E731
+    answers = WITH_HIMALAYAS_ANSWERS
+    everything(
+        tmp_path, FakeSearch(answers), inputs=inputs, pages=WITH_HIMALAYAS, alerts=alerts,
+        himalayas=False,
+    )  # fmt: skip
+
+    _, _, chain_dir = everything(
+        tmp_path, FakeSearch(answers), inputs=inputs, pages=WITH_HIMALAYAS, alerts=alerts
+    )
+
+    assert [row["title"] for row in himalayas_rows_of(chain_dir)] == [
+        "Elixir Engineer",
+        "Zig Engineer",
+    ]
+
+
+def test_a_trial_takes_only_as_many_himalayas_jobs_as_its_limit(tmp_path: Path) -> None:
+    """A trial takes only as many Himalayas jobs as its limit."""
+    _, _, chain_dir = everything(
+        tmp_path, FakeSearch(WITH_HIMALAYAS_ANSWERS), pages=WITH_HIMALAYAS, limit=1
+    )
+
+    rows = read_table(chain_dir / "new-trial" / "himalayas_rows.csv")
+    assert [row["title"] for row in rows] == ["Elixir Engineer"]
+
+
+# ---- the kind of page ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("url", "company", "kind"),
+    [
+        ("https://jobs.workable.com/view/abc/cyber-intern-at-proarch", "ProArch", "job site"),
+        ("https://www.arbeitnow.com/jobs/companies/acme/dev-1", "Acme", "job site"),
+        ("https://www.linkedin.com/jobs/view/1", "Acme", "job site"),
+        ("https://himalayas.app/companies/acme/jobs/dev", "Acme", "job site"),
+        ("https://jobs.lever.co/acme/1", "Acme", "hiring system"),
+        ("https://apply.workable.com/acme/j/1", "Acme", "hiring system"),
+        ("https://join.com/companies/acme/1-dev", "Acme", "hiring system"),
+        ("https://careers.acme.com/jobs/1", "Acme GmbH", "company site"),
+        ("https://www.acme.de/karriere/dev", "Acme", "company site"),
+        ("https://unknown.example.org/jobs/1", "Acme", "other site"),
+        ("https://notarbeitnow.com/jobs/1", "Acme", "other site"),
+    ],
+)
+def test_a_page_is_told_apart_by_its_address(url: str, company: str, kind: str) -> None:
+    """A page is told apart by its address."""
+    assert page_kind(url, company) == kind
+
+
+def test_a_verified_line_has_the_kind_of_its_page_and_an_unsolved_one_has_none() -> None:
+    """A verified line has the kind of its page and an unsolved one has none."""
+    jobs = [
+        Job("a1", "arbeitnow", "Dev", "Acme", "Berlin"),
+        Job("a2", "arbeitnow", "Ops", "Beta", "Bonn"),
+    ]
+    pages = [
+        {
+            "origin": "arbeitnow",
+            "id": "a1",
+            "verdict": "VERIFIED: right job, live",
+            "url": "https://jobs.workable.com/view/x/dev-at-acme",
+        }
+    ]
+
+    lines = chain_rows(jobs, pages, [])
+
+    assert [(line["id"], line["page_kind"]) for line in lines] == [("a1", "job site"), ("a2", "")]
+    assert "page_kind" in CHAIN_FIELDS
+
+
+def kind_counts(text: str) -> dict[str, str]:
+    """The lines of the report under `kind of page`, label to the last column."""
+    lines = text.splitlines()
+    start = next(n for n, line in enumerate(lines) if line.startswith("kind of page"))
+    end = next(n for n, line in enumerate(lines) if line.startswith("ways to apply"))
+    return {line.strip().rsplit(None, 1)[0]: line.split()[-1] for line in lines[start + 1 : end]}
+
+
+def test_the_report_counts_the_kinds_of_page_of_the_verified_jobs_only() -> None:
+    """The report counts the kinds of page of the verified jobs only."""
+    rows = make_rows(3, 1, {NO_START: 2})
+    urls = ["https://jobs.lever.co/acme/1", "https://jobs.workable.com/view/x", "", ""]
+    for row, url in zip([r for r in rows if r["solved_by"]], urls, strict=False):
+        row["final_url"] = url or "https://careers.acme.com/1"
+        row["company"] = "Acme"
+    rows[2]["page_kind"] = "other site"  # a stored kind is used, not worked out again
+
+    text = report({"old": rows})
+
+    counts = kind_counts(text)
+    assert counts["hiring system"] == "1"
+    assert counts["job site"] == "1"
+    assert counts["company site"] == "1"
+    assert counts["other site"] == "1"
+    assert counts[NOT_MEASURED] == "0"
+    assert "kind of page, on the verified jobs:" in text
+    assert len(PAGE_KINDS) == 4
+
+
+def test_a_verified_line_with_no_link_is_not_measured_in_the_kinds() -> None:
+    """A verified line with no link is not measured in the kinds."""
+    rows = make_rows(2, 0, {})  # made-up lines have no link and no stored kind
+
+    counts = kind_counts(report({"saved": rows}))
+
+    assert counts[NOT_MEASURED] == "2"
+    assert counts["other site"] == "0"
+
+
+def test_a_page_skipped_for_its_sites_429s_is_not_saved_as_done_either(tmp_path: Path) -> None:
+    """A page skipped for its site's 429s is not saved as done either."""
+    rows = ROWS + "an004,Rust Engineer,Delta,Kiel\n"
+    folder = folder_with_rows(tmp_path, rows)
+    answers = LEVER_ANSWERS | {"Rust": [hit("https://delta.test/jobs/4", "Rust Engineer - Delta")]}
+    lever = (
+        "https://jobs.lever.co/acme/1",
+        "https://jobs.lever.co/beta/2",
+        "https://jobs.lever.co/gamma/3",
+    )
+    server = Server({url: (429, "slow") for url in lever})
+
+    def cut(request: httpx.Request) -> httpx.Response:
+        if "delta.test" in str(request.url) and not str(request.url).endswith("robots.txt"):
+            raise RuntimeError("the run is cut")
+        return server(request)
+
+    client = httpx.Client(transport=httpx.MockTransport(cut), follow_redirects=True)
+    with pytest.raises(RuntimeError):
+        run(folder, FakeSearch(answers), client, client, pause=0)
+
+    partial = folder / "page_check.partial.jsonl"
+    saved = partial.read_text(encoding="utf-8") if partial.exists() else ""
+    assert "an001" not in saved and "an002" not in saved and "an003" not in saved
+
+
+def test_all_leaves_out_postings_and_jobs_the_language_gate_would_drop(tmp_path: Path) -> None:
+    """All leaves out postings and jobs the language gate would drop."""
+    german = {
+        "title": "Entwickler", "company_name": "Firma", "location": "Kiel", "slug": "g",
+        "description": GERMAN,
+    }  # fmt: skip
+    spanish = himalayas_job("Consultor SAP", "Pontual") | {"description": GERMAN}
+    pages = WITH_HIMALAYAS | {
+        f"{API_URL}?page=1": json.dumps({"data": [OLD_POSTING, NEW_POSTING, german]}),
+        f"{HIMALAYAS_URL}?limit=20": json.dumps(
+            {"jobs": [spanish, himalayas_job("Elixir Engineer", "Epsilon")]}
+        ),
+    }
+
+    _, _, chain_dir = everything(tmp_path, FakeSearch(WITH_HIMALAYAS_ANSWERS), pages=pages)
+
+    new_titles = {job.title for job in read_jobs(chain_dir / "new")}
+    assert "Entwickler" not in new_titles and "Consultor SAP" not in new_titles
+    assert {"Rust Engineer", "Elixir Engineer"} <= new_titles
+
+
+# ---- the board hop -------------------------------------------------------------------------
+
+BOARD = "https://www.arbeitnow.com/jobs/companies/acme/python-dev-1"
+HOP_ROWS = (
+    "linkedin_job_id,title,company,city,board_url\n"
+    f"an001,Python Developer,Acme,Hamburg,{BOARD}\n"
+    "an002,Data Engineer,Beta,Berlin,\n"
+)
+TAGGED = ACME_PAGE + "?utm_source=arbeitnow.com&ref=arbeitnow.com"
+
+
+def hop_pages(**more: Any) -> dict[str, Any]:
+    """The fake internet where Acme's Apply button leads to its Lever page."""
+    return PAGES | {BOARD + "/apply": (302, "", {"location": TAGGED})} | more
+
+
+def test_a_job_the_board_sends_to_a_live_company_page_is_solved_without_any_search(
+    tmp_path: Path,
+) -> None:
+    """A job the board sends to a live company page is solved without any search."""
+    folder = folder_with_rows(tmp_path, HOP_ROWS)
+    search = FakeSearch(ANSWERS)
+
+    code, _ = run_set(folder, search, hop_pages())
+
+    assert code == 0
+    line = {row["id"]: row for row in read_table(folder / "chain_results.csv")}["an001"]
+    assert line["solved_by"] == SOLVED_BY_HOP
+    assert line["final_url"] == ACME_PAGE  # the board's tags are gone
+    assert (line["hop"], line["job_search"]) == ("found", "not needed: board hop")
+    assert line["apply_methods"] not in ("", NOT_MEASURED)  # the page's ways to apply are kept
+    assert not [q for q in search.queries if "Python Developer" in q or "Acme" in q]
+
+
+def test_a_job_without_a_board_address_is_not_hopped_and_goes_on_to_the_search(
+    tmp_path: Path,
+) -> None:
+    """A job without a board address is not hopped and goes on to the search."""
+    folder = folder_with_rows(tmp_path, HOP_ROWS)
+    search = FakeSearch({"Data Engineer": [hit(BETA_PAGE, "Data Engineer - Beta")]})
+
+    _, server = run_set(folder, search, hop_pages())
+
+    lines = {row["id"]: row for row in read_table(folder / "chain_results.csv")}
+    assert lines["an002"]["hop"] == ""
+    assert lines["an002"]["solved_by"] == SOLVED_BY_SEARCH
+    assert [u for u in server.asked if u.endswith("/apply")] == [BOARD + "/apply"]
+
+
+def test_a_company_page_that_does_not_verify_leaves_the_job_to_the_search(tmp_path: Path) -> None:
+    """A company page that does not verify leaves the job to the search."""
+    folder = folder_with_rows(tmp_path, HOP_ROWS)
+    wrong = {ACME_PAGE: job_page(title="Cook", company="Other Co")}
+    search = FakeSearch({"Python Developer": [hit("https://jobs.lever.co/acme/2")]})
+
+    run_set(folder, search, hop_pages(**wrong))
+
+    line = {row["id"]: row for row in read_table(folder / "chain_results.csv")}["an001"]
+    assert line["hop"] == "found"  # the board gave a link ...
+    assert line["solved_by"] != SOLVED_BY_HOP  # ... but its page was not the job
+    assert [q for q in search.queries if "Python Developer" in q]  # so it was searched
+
+
+def test_a_board_that_does_not_redirect_leaves_the_job_to_the_search(tmp_path: Path) -> None:
+    """A board that does not redirect leaves the job to the search."""
+    folder = folder_with_rows(tmp_path, HOP_ROWS)
+    search = FakeSearch(ANSWERS)
+
+    run_set(folder, search, PAGES)  # the Apply address is a 404
+
+    lines = {row["id"]: row for row in read_table(folder / "chain_results.csv")}
+    assert lines["an001"]["hop"] == "no redirect"
+    assert lines["an001"]["solved_by"] == SOLVED_BY_SEARCH
+
+
+def test_after_two_429s_the_board_is_not_asked_again_and_the_jobs_go_to_the_search(
+    tmp_path: Path,
+) -> None:
+    """After two 429s the board is not asked again and the jobs go to the search."""
+    rows = "linkedin_job_id,title,company,city,board_url\n" + "".join(
+        f"an00{n},Dev {n},Co{n},X,https://www.arbeitnow.com/jobs/companies/co{n}/dev-{n}\n"
+        for n in range(1, 5)
+    )
+    folder = folder_with_rows(tmp_path, rows)
+    pages = {
+        f"https://www.arbeitnow.com/jobs/companies/co{n}/dev-{n}/apply": (429, "")
+        for n in range(1, 5)
+    }
+
+    _, server = run_set(folder, FakeSearch({}), pages)
+
+    assert len([u for u in server.asked if u.endswith("/apply")]) == 2
+    lines = read_table(folder / "chain_results.csv")
+    assert [row["hop"] for row in lines] == ["rate limited (429)"] * 2 + [
+        "rate limited (not asked)"
+    ] * 2
+
+
+def test_a_board_whose_robots_txt_disallows_the_apply_address_is_never_asked(
+    tmp_path: Path,
+) -> None:
+    """A board whose robots.txt disallows the apply address is never asked."""
+    folder = folder_with_rows(tmp_path, HOP_ROWS)
+    robots = {"https://www.arbeitnow.com/robots.txt": "User-agent: *\nDisallow: /jobs/"}
+
+    _, server = run_set(folder, FakeSearch(ANSWERS), hop_pages(**robots))
+
+    assert not [u for u in server.asked if u.endswith("/apply")]
+    line = {row["id"]: row for row in read_table(folder / "chain_results.csv")}["an001"]
+    assert line["hop"] == "robots.txt disallows"
+
+
+def test_running_again_does_not_hop_again_and_redo_does(tmp_path: Path) -> None:
+    """Running again does not hop again and redo does."""
+    folder = folder_with_rows(tmp_path, HOP_ROWS)
+    run_set(folder, FakeSearch(ANSWERS), hop_pages())
+
+    _, again = run_set(folder, FakeSearch(ANSWERS), hop_pages())
+    assert not [u for u in again.asked if u.endswith("/apply")]
+
+    page_client, fetch_client, redone = clients(hop_pages())
+    run(folder, FakeSearch(ANSWERS), page_client, fetch_client, redo=True, pause=0)
+    assert [u for u in redone.asked if u.endswith("/apply")] == [BOARD + "/apply"]
+
+
+def test_the_search_steps_never_look_for_a_job_the_hop_solved(tmp_path: Path) -> None:
+    """The search steps never look for a job the hop solved."""
+    folder = folder_with_rows(tmp_path, HOP_ROWS)
+    search = FakeSearch(ANSWERS)
+
+    run_set(folder, search, hop_pages())
+
+    assert "Acme careers" not in search.careers_calls()
+    assert search.careers_calls() == [] or all("Acme" not in q for q in search.careers_calls())
+    assert "an001" not in (folder / "arbeitnow_results.csv").read_text(encoding="utf-8")
+
+
+def test_the_report_counts_the_hop_asked_the_links_it_gave_and_what_it_solved(
+    tmp_path: Path,
+) -> None:
+    """The report counts the hop asked the links it gave and what it solved."""
+    folder = folder_with_rows(tmp_path, HOP_ROWS)
+    run_set(folder, FakeSearch(ANSWERS), hop_pages())
+
+    text = report({"new": read_table(folder / "chain_results.csv")})
+
+    values = {
+        line.split("  ")[0].strip(): line.split()[-1] for line in text.splitlines() if "  " in line
+    }
+    assert values["board hop: asked"] == "1"
+    assert values["board hop: gave a link"] == "1"
+    [solved_line] = [x for x in text.splitlines() if x.startswith("solved by the board hop")]
+    assert solved_line.endswith("1 (50%)")
+
+
+def test_chain_rows_prefers_a_verified_hop_and_ignores_a_failed_one() -> None:
+    """Chain rows prefers a verified hop and ignores a failed one."""
+    jobs = [Job("a1", "arbeitnow", "T", "Acme", "X"), Job("a2", "arbeitnow", "T2", "Beta", "Y")]
+    hops = [
+        {
+            "origin": "arbeitnow",
+            "id": "a1",
+            "hop_reason": "found",
+            "verdict": "VERIFIED: x",
+            "url": "https://u/1",
+        },
+        {
+            "origin": "arbeitnow",
+            "id": "a2",
+            "hop_reason": "no redirect",
+            "verdict": "no link: no redirect",
+            "url": "",
+        },
+    ]
+
+    lines = chain_rows(jobs, [], [], hops)
+
+    assert (lines[0]["solved_by"], lines[0]["final_url"]) == (SOLVED_BY_HOP, "https://u/1")
+    assert (lines[1]["solved_by"], lines[1]["hop"]) == ("", "no redirect")
+
+
+def test_a_board_whose_robots_txt_cannot_be_read_is_not_asked(tmp_path: Path) -> None:
+    """A board whose robots.txt cannot be read is not asked."""
+    folder = folder_with_rows(tmp_path, HOP_ROWS)
+    robots = {"https://www.arbeitnow.com/robots.txt": (503, "down")}
+
+    _, server = run_set(folder, FakeSearch(ANSWERS), hop_pages(**robots))
+
+    assert not [u for u in server.asked if u.endswith("/apply")]
+    line = {row["id"]: row for row in read_table(folder / "chain_results.csv")}["an001"]
+    assert line["hop"] == "robots.txt unreadable"
+
+
+def test_a_data_set_with_no_board_addresses_has_no_hop_step(tmp_path: Path) -> None:
+    """A data set with no board addresses has no hop step."""
+    folder = folder_with_rows(tmp_path)
+
+    run_set(folder, FakeSearch(ANSWERS))
+
+    assert not (folder / "hop_results.csv").exists()
+    assert {row["hop"] for row in read_table(folder / "chain_results.csv")} == {""}
+
+
+# ---- the company name guess ----------------------------------------------------------------
+
+
+def test_a_job_whose_company_has_a_board_under_its_name_is_solved_without_the_search(
+    tmp_path: Path,
+) -> None:
+    """A job whose company has a board under its name is solved without the search."""
+    folder = folder_with_rows(tmp_path)
+    search = FakeSearch(ANSWERS)
+
+    run_set(folder, search, guess=True)
+
+    lines = {row["id"]: row for row in read_table(folder / "chain_results.csv")}
+    assert lines["an002"]["solved_by"] == SOLVED_BY_GUESS
+    assert lines["an002"]["guess"] == "lever:beta"
+    assert lines["an002"]["job_search"] == "not needed: company name guess"
+    assert lines["an001"]["guess"] == "no board"
+    assert not [q for q in search.queries if "Data Engineer" in q or "Beta" in q]
+
+
+def test_the_name_guess_can_be_left_out(tmp_path: Path) -> None:
+    """The name guess can be left out."""
+    folder = folder_with_rows(tmp_path)
+
+    run_set(folder, FakeSearch(ANSWERS), guess=False)
+
+    assert not (folder / "guess_results.csv").exists()
+    assert {row["guess"] for row in read_table(folder / "chain_results.csv")} == {""}
+
+
+def test_on_a_data_set_that_ran_before_only_the_jobs_nothing_solved_are_guessed(
+    tmp_path: Path,
+) -> None:
+    """On a data set that ran before only the jobs nothing solved are guessed."""
+    folder = folder_with_rows(tmp_path)
+    run_set(folder, FakeSearch(ANSWERS), guess=False)
+    before = {row["id"]: row["solved_by"] for row in read_table(folder / "chain_results.csv")}
+    page_client, fetch_client, server = clients(PAGES)
+
+    run(folder, FakeSearch(ANSWERS), page_client, fetch_client, pause=0)
+
+    tried = {row["id"] for row in read_table(folder / "guess_results.csv")}
+    assert tried == {job for job, solved in before.items() if not solved}
+    after = {row["id"]: row["solved_by"] for row in read_table(folder / "chain_results.csv")}
+    assert {job: by for job, by in after.items() if before[job]} == {
+        j: b for j, b in before.items() if b
+    }
+    assert not [u for u in server.asked if "acme" in u]  # Acme was solved: not guessed
+
+
+def test_redo_also_forgets_the_name_guess(tmp_path: Path) -> None:
+    """Redo also forgets the name guess."""
+    folder = folder_with_rows(tmp_path)
+    run_set(folder, FakeSearch(ANSWERS), guess=True)
+    page_client, fetch_client, server = clients(PAGES)
+
+    run(folder, FakeSearch(ANSWERS), page_client, fetch_client, redo=True, pause=0)
+
+    assert [u for u in server.asked if u == BETA_FEED]  # Beta's board was guessed again
+
+
+def test_the_report_counts_the_jobs_guessed_the_boards_found_and_the_jobs_solved(
+    tmp_path: Path,
+) -> None:
+    """The report counts the jobs guessed the boards found and the jobs solved."""
+    folder = folder_with_rows(tmp_path)
+    run_set(folder, FakeSearch(ANSWERS), guess=True)
+
+    text = report({"new": read_table(folder / "chain_results.csv")})
+
+    lines = {
+        line.split("  ")[0].strip(): line.split()[-1] for line in text.splitlines() if "  " in line
+    }
+    assert lines["name guess: jobs tried"] == "3"
+    assert lines["name guess: board found"] == "1"
+    [solved_line] = [x for x in text.splitlines() if x.startswith("solved by the name guess")]
+    assert solved_line.endswith("1 (33%)")
+
+
+def test_chain_rows_looks_at_the_steps_in_the_order_they_run() -> None:
+    """Chain rows looks at the steps in the order they run."""
+    job = Job("a1", "arbeitnow", "T", "Acme", "X")
+    hop = {
+        "origin": "arbeitnow",
+        "id": "a1",
+        "hop_reason": "found",
+        "verdict": "VERIFIED: x",
+        "url": "https://hop/1",
+    }
+    guess = {
+        "origin": "arbeitnow",
+        "id": "a1",
+        "outcome": FOUND,
+        "found_url": "https://guess/1",
+        "guess": "lever:acme",
+    }
+    page = {"origin": "arbeitnow", "id": "a1", "verdict": "VERIFIED: x", "url": "https://page/1"}
+    match = {"origin": "arbeitnow", "id": "a1", "outcome": FOUND, "found_url": "https://careers/1"}
+
+    def solved(*, hops=None, guesses=None, pages=None, matches=None) -> tuple[str, str]:  # type: ignore[no-untyped-def]
+        [line] = chain_rows([job], pages or [], matches or [], hops, guesses)
+        return line["solved_by"], line["final_url"]
+
+    assert solved(hops=[hop], guesses=[guess], pages=[page], matches=[match]) == (
+        SOLVED_BY_HOP,
+        "https://hop/1",
+    )
+    assert solved(guesses=[guess], pages=[page], matches=[match]) == (
+        SOLVED_BY_GUESS,
+        "https://guess/1",
+    )
+    assert solved(pages=[page], matches=[match]) == (SOLVED_BY_SEARCH, "https://page/1")
+    assert solved(matches=[match]) == (SOLVED_BY_CAREERS, "https://careers/1")
+
+
+# ---- the page check shared by the hop and the page step ------------------------------------
+
+
+def test_check_page_does_not_ask_a_site_that_refused_twice_and_says_so() -> None:
+    """Check page does not ask a site that refused twice and says so."""
+    page_client, _, server = clients({"https://x.test/job": (429, "slow")})
+    robots = Robots(page_client, pause=0)
+    limits = SiteLimits()
+    job = {
+        "id": "1",
+        "origin": "o",
+        "title": "T",
+        "company": "C",
+        "city": "X",
+        "url": "https://x.test/job",
+    }
+
+    first, asked_first = check_page(page_client, robots, job, limits)
+    second, _ = check_page(page_client, robots, job, limits)
+    third, asked_third = check_page(page_client, robots, job, limits)
+
+    assert (first["verdict"], asked_first) == ("rate limited", True)
+    assert second["verdict"] == "rate limited"
+    assert (third["verdict"], asked_third) == ("rate limited", False)
+    assert len([u for u in server.asked if u == "https://x.test/job"]) == 2
+
+
+# ---- jobs verified by the hiring system's record -------------------------------------------
+
+
+def test_a_job_saved_by_the_record_is_marked_in_the_table_and_counted_in_the_report() -> None:
+    """A job saved by the record is marked in the table and counted in the report."""
+    job = Job("a1", "arbeitnow", "T", "Acme", "X")
+    other = Job("a2", "arbeitnow", "T2", "Acme", "X")
+    base = {
+        "origin": "arbeitnow",
+        "found_url": "https://c/1",
+        "outcome": FOUND,
+        "apply_methods": "",
+    }
+    found = [
+        base | {"id": "a1", "note": f"{RECORD_NOTE} (page: nothing readable)"},
+        base | {"id": "a2", "note": ""},
+    ]
+
+    lines = {line["id"]: line for line in chain_rows([job, other], [], found)}
+
+    assert (lines["a1"]["by_record"], lines["a2"]["by_record"]) == ("yes", "")
+    assert lines["a1"]["apply_methods"] == NOT_MEASURED  # a record says nothing about applying
+    text = report({"x": list(lines.values())})
+    [count] = [x for x in text.splitlines() if "verified by the job record" in x]
+    assert count.split()[-1] == "1"

@@ -18,10 +18,36 @@ from fresh_arbeitnow_rows import (
     write_rows,
 )
 
+ENGLISH = (
+    "<p>We are looking for an experienced engineer to join our team and build reliable software "
+    "for our customers. You will work with a friendly team and write clean, tested code.</p>"
+)
+GERMAN = (
+    "<p>Wir suchen einen erfahrenen Entwickler für unser Team, der gemeinsam mit unseren Kunden "
+    "zuverlässige Software entwickelt. Wir bieten ein flexibles Arbeitsumfeld und viele "
+    "Vorteile.</p>"
+)
 
-def item(title: str = "Python Developer", company: str = "Acme", location: str = "Berlin") -> dict:
+
+ANY_URL = "https://www.arbeitnow.com/jobs/companies/acme/python-developer-1"
+
+
+def item(
+    title: str = "Python Developer",
+    company: str = "Acme",
+    location: str = "Berlin",
+    description: str = ENGLISH,
+    url: str = "https://www.arbeitnow.com/jobs/companies/acme/python-developer-1",
+) -> dict:
     """One posting as the Arbeitnow API sends it (only the fields this step reads)."""
-    return {"title": title, "company_name": company, "location": location, "slug": "x"}
+    return {
+        "title": title,
+        "company_name": company,
+        "location": location,
+        "slug": "x",
+        "url": url,
+        "description": description,
+    }
 
 
 def client_for(body: Any, status: int = 200) -> tuple[httpx.Client, list[httpx.Request]]:
@@ -40,8 +66,8 @@ def test_the_rows_have_an_id_title_company_and_city() -> None:
     rows = fresh_rows([item(), item("Cook", "Beta", "Wien")], set(), 10)
 
     assert rows == [
-        ["an001", "Python Developer", "Acme", "Berlin"],
-        ["an002", "Cook", "Beta", "Wien"],
+        ["an001", "Python Developer", "Acme", "Berlin", ANY_URL],
+        ["an002", "Cook", "Beta", "Wien", ANY_URL],
     ]
 
 
@@ -104,7 +130,13 @@ def test_the_rows_file_round_trips_and_the_known_pairs_are_read_back(tmp_path: P
     write_rows(path, [["an001", "Python, Developer", "Acme", "Berlin"]])
 
     with path.open(newline="", encoding="utf-8") as handle:
-        assert next(csv.reader(handle)) == ["linkedin_job_id", "title", "company", "city"]
+        assert next(csv.reader(handle)) == [
+            "linkedin_job_id",
+            "title",
+            "company",
+            "city",
+            "board_url",
+        ]
     assert read_known(path) == {key_of("Python, Developer", "Acme")}
 
 
@@ -179,3 +211,69 @@ def test_postings_of_another_known_file_are_skipped_and_the_output_need_not_exis
 
     with out.open(newline="", encoding="utf-8") as handle:
         assert [row["title"] for row in csv.DictReader(handle)] == ["New Job"]
+
+
+# ---- the language gate ---------------------------------------------------------------------
+
+
+def test_with_the_gate_a_german_posting_is_left_out_and_without_it_kept() -> None:
+    """With the gate a German posting is left out and without it kept."""
+    items = [item("Entwickler", "Firma", description=GERMAN), item("Developer", "Acme")]
+
+    assert [row[2] for row in fresh_rows(items, set(), 10, english_only=True)] == ["Acme"]
+    assert [row[2] for row in fresh_rows(items, set(), 10)] == ["Firma", "Acme"]
+
+
+def test_the_ids_have_no_gaps_where_the_gate_left_a_posting_out() -> None:
+    """The ids have no gaps where the gate left a posting out."""
+    items = [item("Entwickler", "Firma", description=GERMAN), item("Dev", "Acme"), item("Ops", "B")]
+
+    rows = fresh_rows(items, set(), 10, english_only=True)
+
+    assert [row[0] for row in rows] == ["an001", "an002"]
+
+
+def test_run_applies_the_gate_and_says_how_many_it_left_out(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Run applies the gate and says how many it left out."""
+    client, _ = client_for({"data": [item("Entwickler", "Firma", description=GERMAN), item()]})
+    out = tmp_path / "rows.csv"
+
+    run(client, out, 100, overwrite=False)
+
+    with out.open(newline="", encoding="utf-8") as handle:
+        assert [row["company"] for row in csv.DictReader(handle)] == ["Acme"]
+    assert "Language gate: 1 unseen postings are not English." in capsys.readouterr().out
+
+
+def test_run_keeps_every_language_when_asked(tmp_path: Path) -> None:
+    """Run keeps every language when asked."""
+    client, _ = client_for({"data": [item("Entwickler", "Firma", description=GERMAN), item()]})
+    out = tmp_path / "rows.csv"
+
+    run(client, out, 100, overwrite=False, english_only=False)
+
+    with out.open(newline="", encoding="utf-8") as handle:
+        assert len(list(csv.DictReader(handle))) == 2
+
+
+def test_a_posting_without_an_address_has_an_empty_board_url() -> None:
+    """A posting without an address has an empty board url."""
+    posting = item() | {"url": None}
+
+    assert fresh_rows([posting], set(), 10)[0][4] == ""
+
+
+def test_the_board_url_is_trimmed() -> None:
+    """The board url is trimmed."""
+    assert fresh_rows([item(url="  https://x.test/a  ")], set(), 10)[0][4] == "https://x.test/a"
+
+
+def test_shorter_rows_are_padded_so_every_line_has_every_column(tmp_path: Path) -> None:
+    """Shorter rows are padded so every line has every column."""
+    path = tmp_path / "rows.csv"
+    write_rows(path, [["hi001", "Dev", "Acme", "Remote"]])
+
+    with path.open(newline="", encoding="utf-8") as handle:
+        assert list(csv.reader(handle))[1] == ["hi001", "Dev", "Acme", "Remote", ""]

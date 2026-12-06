@@ -23,6 +23,7 @@ import re
 import time
 import unicodedata
 from collections import Counter
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
 from html.parser import HTMLParser
@@ -46,6 +47,31 @@ LEGAL_WORDS = {
     "sarl", "srl", "spa", "oy", "ab", "as", "aps", "co", "corp", "corporation", "plc", "mbh",
     "gbr", "ohg", "kgaa", "holding", "group", "e", "v",
 }  # fmt: skip
+
+MAX_429_PER_SITE = 2  # answers of 429 from one site, then it is not asked again
+
+
+def host_of(url: str) -> str:
+    """The host of an address, or an empty text if it has none."""
+    return urlparse(url).hostname or ""
+
+
+class SiteLimits:
+    """How often each site answered 429, and so which sites are not to be asked again."""
+
+    def __init__(self, maximum: int = MAX_429_PER_SITE) -> None:
+        """Start with no answers counted."""
+        self._maximum = maximum
+        self._answers: Counter[str] = Counter()
+
+    def record(self, host: str) -> None:
+        """Count one more 429 from this site."""
+        self._answers[host] += 1
+
+    def blocked(self, host: str) -> bool:
+        """True once the site has answered 429 as often as allowed: more requests are refused."""
+        return self._answers[host] >= self._maximum
+
 
 # Phrases a page shows when the vacancy is gone.
 CLOSED_PHRASES = [
@@ -185,6 +211,13 @@ def job_postings(blocks: list[str]) -> list[dict[str, Any]]:
     return found
 
 
+def company_named(company: str, text: str) -> bool:
+    """Whether a company's name, without its legal form, is in a text already run through `norm`."""
+    words = norm(company).split()
+    core = " ".join(word for word in words if word not in LEGAL_WORDS) or " ".join(words)
+    return bool(core) and (core in text or core.replace(" ", "") in text.replace(" ", ""))
+
+
 def title_matches(wanted: str, seen: list[str]) -> bool:
     """Whether any of the texts is the wanted job title (tags, case and accents ignored)."""
     target = norm(without_tags(wanted))
@@ -274,8 +307,6 @@ def judge(job: dict[str, str], html: str, final_url: str, now: datetime | None =
 
     seen_titles = [page.title, *page.headings, page.meta.get("og:title", "")]
     seen_titles += [str(posting.get("title", "")) for posting in postings]
-    words = norm(job["company"]).split()
-    core = " ".join(word for word in words if word not in LEGAL_WORDS) or " ".join(words)
     organisations = " ".join(
         str(posting["hiringOrganization"].get("name", ""))
         for posting in postings
@@ -296,8 +327,7 @@ def judge(job: dict[str, str], html: str, final_url: str, now: datetime | None =
         ),
         "readable": len(text) > 400 or bool(postings),
         "title_ok": title_matches(job["title"], seen_titles),
-        "company_ok": bool(core)
-        and (core in place or core.replace(" ", "") in place.replace(" ", "")),
+        "company_ok": company_named(job["company"], place),
         "city_ok": bool(city) and city in norm(text[:20000] + " " + json.dumps(postings)[:5000]),
         "closed": any(_is_expired(p, now) for p in postings)
         or any(phrase in text.lower()[:20000] for phrase in CLOSED_PHRASES),
@@ -383,16 +413,26 @@ def check(client: httpx.Client, robots: Robots, job: dict[str, str], skip_join: 
     return row | judge(job, body.decode("utf-8", errors="replace"), final_url)
 
 
-def candidates(out_dir: Path = HERE / "out", rows_dir: Path = HERE) -> list[dict[str, str]]:
+def candidates(
+    out_dir: Path = HERE / "out", rows_dir: Path = HERE, origins: Sequence[str] | None = None
+) -> list[dict[str, str]]:
     """The best employer-looking result of each job, from the earlier search runs.
 
     A result counts when it is tagged as a hiring system or as the company's name, and its
-    title matched. The best is the one ranked first.
+    title matched. The best is the one ranked first. By default the two sources of the first
+    experiments are read, from where those runs left them; with `origins`, each one is read
+    from `<origin>_results.csv` in `out_dir` and `<origin>_rows.csv` in `rows_dir`.
     """
-    sets = [
-        ("arbeitnow", out_dir / "arbeitnow_results.csv", rows_dir / "arbeitnow_rows.csv"),
-        ("linkedin", out_dir / "linkedin_results.csv", out_dir / "linkedin_rows.csv"),
-    ]
+    if origins is None:
+        sets = [
+            ("arbeitnow", out_dir / "arbeitnow_results.csv", rows_dir / "arbeitnow_rows.csv"),
+            ("linkedin", out_dir / "linkedin_results.csv", out_dir / "linkedin_rows.csv"),
+        ]
+    else:
+        sets = [
+            (origin, out_dir / f"{origin}_results.csv", rows_dir / f"{origin}_rows.csv")
+            for origin in origins
+        ]
     found: list[dict[str, str]] = []
     for origin, results_file, rows_file in sets:
         with open(rows_file, newline="") as handle:

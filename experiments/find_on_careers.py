@@ -12,7 +12,8 @@ entry found is opened and judged by the rules of `verify_pages.py`: "found" mean
 VERIFIED, the right job and live.
 
 Limits, to stay polite: at most `REQUEST_CAP` requests per company (robots.txt files are not
-counted), one second between requests, two answers of 429 stop the run. HTML pages are opened
+counted), one second between requests, a site that answered 429 twice is not asked again (the
+others go on). HTML pages are opened
 only if the site's robots.txt allows them; the documented public job lists of the hiring
 systems are read without that check. Redirects are followed by hand, at most five, and an
 address that is not public (localhost, a private IP) is never requested. Pages that need
@@ -29,16 +30,14 @@ Add `--limit 10` to try a few companies first. Run the tests with: uv run pytest
 import argparse
 import csv
 import ipaddress
-import json
 import re
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urldefrag, urljoin, urlparse
-from xml.etree import ElementTree
 
 import httpx
 from search_careers import CAREER_WORDS, company_key, read_companies, read_verified, site_key
@@ -49,9 +48,21 @@ from verify_pages import (
     USER_AGENT,
     PageFacts,
     Robots,
+    SiteLimits,
+    host_of,
     judge,
     norm,
     title_matches,
+)
+from verify_record import RECORD_NOTE, judge_record
+
+from job_scout.apply_link.boards import (
+    SMARTRECRUITERS_HOSTS,
+    Entry,
+    Listing,
+    board_of,
+    feed_url,
+    parse_feed,
 )
 
 REQUEST_CAP = 6
@@ -59,7 +70,7 @@ MAX_DEPTH = 2  # the starting page, then the pages it leads to
 MAX_REDIRECTS = 5
 FEED_MAX_BYTES = 20_000_000  # a big company's whole job list is far larger than a page
 MAX_LIST_LINKS = 3
-SMARTRECRUITERS_PAGE = 100
+MAX_JOIN_PAGES = 4  # JOIN shows 5 jobs a page: 4 pages are 20 jobs, 4 requests
 
 # Outcomes of one job, in the order they are reported.
 FOUND = "FOUND: right job, live"
@@ -68,9 +79,7 @@ NOT_LISTED = "not listed on the pages it could read"
 UNREADABLE = "careers pages could not be read"
 NO_START = "no careers page from the search"
 
-_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
-_GREENHOUSE_HOSTS = {"boards.greenhouse.io", "job-boards.greenhouse.io"}
-_PERSONIO_SUFFIXES = ("jobs.personio.de", "jobs.personio.com")
+_JOIN_PAGING = re.compile(r'"pagination":\s*\{"page":\s*(\d+),\s*"pageCount":\s*(\d+)')
 _REDIRECTS = {301, 302, 303, 307, 308}
 FIELDS = [
     "id", "origin", "company", "start_kind", "start_url", "route", "entries", "title_hits",
@@ -87,24 +96,7 @@ class Job:
     title: str
     company: str
     city: str
-
-
-@dataclass(frozen=True)
-class Entry:
-    """One job as a careers page lists it: its title, where, and its link."""
-
-    title: str
-    location: str
-    url: str
-
-
-@dataclass(frozen=True)
-class Board:
-    """A company's list of jobs on a hiring system."""
-
-    vendor: str
-    name: str
-    host: str
+    board_url: str = ""  # the posting's address on the board it came from, when the rows keep it
 
 
 @dataclass(frozen=True)
@@ -113,15 +105,6 @@ class Start:
 
     url: str
     kind: str
-
-
-@dataclass
-class Listing:
-    """What one page showed: the jobs on it, the pages worth reading next, and a remark."""
-
-    entries: list[Entry]
-    follow: list[str] = field(default_factory=list)
-    note: str = ""
 
 
 @dataclass
@@ -158,144 +141,7 @@ def is_public(url: str) -> bool:
         return True
 
 
-def board_of(url: str) -> Board | None:
-    """The company list on a hiring system that a link belongs to, or None.
-
-    The name is checked against a plain pattern, since it goes into a request address.
-    """
-    parts = urlparse(url)
-    host = (parts.hostname or "").lower()
-    segments = [part for part in parts.path.split("/") if part]
-    first = segments[0] if segments else ""
-    labels = host.split(".")
-    vendor, name = "", ""
-    if host in _GREENHOUSE_HOSTS:
-        vendor, name = "greenhouse", first
-    elif host == "jobs.lever.co":
-        vendor, name = "lever", first
-    elif host.endswith(".ashbyhq.com") and labels[0] not in ("www", "api"):
-        vendor, name = "ashby", first
-    elif host in ("jobs.smartrecruiters.com", "careers.smartrecruiters.com"):
-        vendor, name = "smartrecruiters", first
-    elif host == "apply.workable.com":
-        vendor, name = "workable", first
-    elif host.endswith(".recruitee.com") and len(labels) == 3 and labels[0] != "www":
-        vendor, name = "recruitee", labels[0]
-    elif len(labels) == 4 and ".".join(labels[1:]) in _PERSONIO_SUFFIXES:
-        vendor, name = "personio", labels[0]
-    elif host == "join.com" and first == "companies" and len(segments) == 2:
-        vendor, name = "join", segments[1]
-    if not vendor or not _NAME.fullmatch(name):
-        return None
-    return Board(vendor, name, host)
-
-
-def feed_url(board: Board) -> str | None:
-    """Where the hiring system publishes the company's jobs, or None if it does not."""
-    name = board.name
-    feeds = {
-        "recruitee": f"https://{name}.recruitee.com/api/offers/",
-        "greenhouse": f"https://boards-api.greenhouse.io/v1/boards/{name}/jobs",
-        "lever": f"https://api.lever.co/v0/postings/{name}?mode=json",
-        "ashby": f"https://api.ashbyhq.com/posting-api/job-board/{name}",
-        "smartrecruiters": (
-            f"https://api.smartrecruiters.com/v1/companies/{name}/postings"
-            f"?limit={SMARTRECRUITERS_PAGE}"
-        ),
-        "workable": f"https://apply.workable.com/api/v1/widget/accounts/{name}",
-        "personio": f"https://{name}.{board.host.split('.', 1)[-1]}/xml",
-    }
-    return feeds.get(board.vendor)
-
-
 # ---- reading what a page or a job list shows -----------------------------------------------
-
-
-def _text(value: Any) -> str:
-    return value.strip() if isinstance(value, str) else ""
-
-
-def _items(payload: Any, key: str | None) -> list[Any]:
-    items = payload.get(key) if key and isinstance(payload, dict) else payload
-    if not isinstance(items, list):
-        raise ValueError(f"the answer has no list of jobs{f' under {key!r}' if key else ''}")
-    return items
-
-
-def _inner(value: Any, key: str) -> str:
-    return _text(value.get(key)) if isinstance(value, dict) else ""
-
-
-def _feed_entries(board: Board, payload: Any) -> tuple[list[Entry], str]:
-    """The entries of a JSON job list, and a remark if the list is cut short."""
-    note = ""
-    jobs: list[dict[str, Any]]
-    if board.vendor == "recruitee":
-        jobs = [j for j in _items(payload, "offers") if isinstance(j, dict)]
-        rows = [
-            (j.get("title"), j.get("city") or j.get("location"), j.get("careers_url")) for j in jobs
-        ]
-    elif board.vendor == "greenhouse":
-        jobs = [j for j in _items(payload, "jobs") if isinstance(j, dict)]
-        rows = [
-            (j.get("title"), _inner(j.get("location"), "name"), j.get("absolute_url")) for j in jobs
-        ]
-    elif board.vendor == "lever":
-        jobs = [j for j in _items(payload, None) if isinstance(j, dict)]
-        rows = [
-            (j.get("text"), _inner(j.get("categories"), "location"), j.get("hostedUrl"))
-            for j in jobs
-        ]
-    elif board.vendor == "ashby":
-        jobs = [j for j in _items(payload, "jobs") if isinstance(j, dict)]
-        rows = [(j.get("title"), j.get("location"), j.get("jobUrl")) for j in jobs]
-    elif board.vendor == "workable":
-        jobs = [j for j in _items(payload, "jobs") if isinstance(j, dict)]
-        rows = [(j.get("title"), j.get("city"), j.get("url")) for j in jobs]
-    else:  # smartrecruiters
-        jobs = [j for j in _items(payload, "content") if isinstance(j, dict)]
-        rows = [
-            (
-                j.get("name"),
-                _inner(j.get("location"), "city"),
-                f"https://jobs.smartrecruiters.com/{board.name}/{j['id']}" if j.get("id") else "",
-            )
-            for j in jobs
-        ]
-        total = payload.get("totalFound") if isinstance(payload, dict) else None
-        if isinstance(total, int) and total > len(jobs):
-            note = f"only the first {len(jobs)} of {total} jobs"
-    entries = [Entry(_text(t), _text(loc), _text(u)) for t, loc, u in rows]
-    return [entry for entry in entries if entry.title and entry.url], note
-
-
-def _personio_entries(board: Board, text: str) -> list[Entry]:
-    root = ElementTree.fromstring(text)
-    if root.tag != "workzag-jobs":
-        raise ValueError("the answer is not a Personio job list")
-    base = f"https://{board.name}.{board.host.split('.', 1)[-1]}/job/"
-    entries = []
-    for position in root.findall("position"):
-        title = _text(position.findtext("name"))
-        job_id = _text(position.findtext("id"))
-        if title and job_id:
-            entries.append(Entry(title, _text(position.findtext("office")), base + job_id))
-    return entries
-
-
-def parse_feed(board: Board, text: str) -> Listing:
-    """Read the answer of a hiring system's public job list.
-
-    Raises:
-        ValueError: If the answer is not in the shape that system is known to use.
-    """
-    if board.vendor == "personio":
-        try:
-            return Listing(_personio_entries(board, text))
-        except ElementTree.ParseError as error:
-            raise ValueError(f"the answer is not XML ({error})") from error
-    entries, note = _feed_entries(board, json.loads(text))
-    return Listing(entries, note=note)
 
 
 def _absolute(base: str, href: str) -> str | None:
@@ -344,8 +190,33 @@ def html_listing(page_url: str, html: str, known_boards: set[tuple[str, str]]) -
             and CAREER_WORDS.search(urlparse(entry.url).path + " " + entry.title)
         ):
             lists.append(entry.url)
+    more_pages, cut = _join_pages(page_url, html)
     note = "" if entries else "the page has no links (probably JavaScript)"
-    return Listing(entries, boards[:1] + lists[:MAX_LIST_LINKS], note)
+    follow = boards[:1] + lists[:MAX_LIST_LINKS] + more_pages
+    return Listing(entries, follow, "; ".join(part for part in (note, cut) if part))
+
+
+def _join_pages(page_url: str, html: str) -> tuple[list[str], str]:
+    """The other pages of a JOIN company's job list (`?page=2`, ...), and a remark if cut short.
+
+    JOIN shows 5 jobs a page and says in the first page how many pages there are. Only the
+    first page leads on to the others, so a page is never followed to itself.
+    """
+    board = board_of(page_url)
+    paging = _JOIN_PAGING.search(html)
+    if not board or board.vendor != "join" or not paging or int(paging[1]) != 1:
+        return [], ""
+    count = int(paging[2])
+    base = page_url.split("?", 1)[0]
+    pages = [f"{base}?page={number}" for number in range(2, min(count, MAX_JOIN_PAGES) + 1)]
+    cut = f"JOIN board has {count} pages, only the first {MAX_JOIN_PAGES} were read"
+    return pages, cut if count > MAX_JOIN_PAGES else ""
+
+
+def _is_vendor_front_page(url: str) -> bool:
+    """Whether an address is SmartRecruiters' own front page, where a made-up company is sent."""
+    parts = urlparse(url)
+    return (parts.hostname or "") in SMARTRECRUITERS_HOSTS and not parts.path.strip("/")
 
 
 def pick(job: Job, entries: list[Entry]) -> tuple[Entry | None, int]:
@@ -374,20 +245,19 @@ class Fetcher:
         pause: float = PAUSE_SECONDS,
         cap: int = REQUEST_CAP,
         sleep: Callable[[float], None] = time.sleep,
+        limits: SiteLimits | None = None,
     ) -> None:
-        """Start with no requests made. The client must not follow redirects by itself."""
+        """Start with no requests made. The client must not follow redirects by itself.
+
+        `limits` can be shared with other steps, so a site that refused one is not asked by all.
+        """
         self._client = client
         self._robots = robots
         self._pause = pause
         self._cap = cap
         self._sleep = sleep
         self.used: Counter[str] = Counter()
-        self.limited = 0
-
-    @property
-    def stopped(self) -> bool:
-        """True after two answers of 429: more requests would only be refused."""
-        return self.limited >= 2
+        self.limits = limits or SiteLimits()
 
     def get(self, company: str, url: str, *, feed: bool = False) -> Fetched:
         """Fetch a page, or a job list when `feed` is true (no robots.txt check for those).
@@ -398,6 +268,9 @@ class Fetcher:
         for _ in range(MAX_REDIRECTS + 1):
             if not is_public(current):
                 return Fetched(reason="address is not public")
+            host = host_of(current)
+            if self.limits.blocked(host):
+                return Fetched(reason="rate limited (429)")  # more requests would only be refused
             if not feed:
                 allowed = self._robots.allows(current)
                 if allowed is None:
@@ -419,7 +292,7 @@ class Fetcher:
                 current = urljoin(current, location)
                 continue
             if status == 429:
-                self.limited += 1
+                self.limits.record(host)
                 return Fetched(reason="rate limited (429)")
             if status != 200:
                 return Fetched(reason=f"HTTP {status}")
@@ -466,21 +339,26 @@ class Crawl:
 
     def _read(self, url: str) -> None:
         board = board_of(url)
+        feed = feed_url(board) if board else None
         if board:
-            if (board.vendor, board.name) in self._boards:
+            # A list is read once; a board shown as pages (JOIN) is read page by page.
+            if feed and (board.vendor, board.name) in self._boards:
                 return
             self._boards.add((board.vendor, board.name))
-        feed = feed_url(board) if board else None
         got = self._fetcher.get(self._company, feed or url, feed=feed is not None)
         if not got.ok:
             self.notes.append(f"{feed or url}: {got.reason}")
+            return
+        if board and not feed and _is_vendor_front_page(got.final_url):
+            self.notes.append(f"{url}: no such board (sent to the front page)")
             return
         try:
             if board and feed:
                 listing = parse_feed(board, got.text)
                 self.route.append(f"{board.vendor} feed")
             else:
-                listing = html_listing(url, got.text, self._boards)
+                # links are relative to where the page ended up, not to the address first asked
+                listing = html_listing(got.final_url or url, got.text, self._boards)
                 self.route.append("page links")
         except ValueError as error:
             self.notes.append(f"{feed}: {error}")
@@ -494,7 +372,8 @@ class Crawl:
                 self._frontier.append(target)
 
 
-def _row(job: Job, outcome: str, start: Start | None, **more: Any) -> dict[str, Any]:
+def result_row(job: Job, outcome: str, start: Start | None, **more: Any) -> dict[str, Any]:
+    """One row of the results table: every column present, empty unless given."""
     base = {
         "id": job.id,
         "origin": job.origin,
@@ -506,24 +385,59 @@ def _row(job: Job, outcome: str, start: Start | None, **more: Any) -> dict[str, 
     return {name: "" for name in FIELDS} | base | more
 
 
+def _judge_by_record(fetcher: Fetcher, name: str, job: Job, entry: Entry) -> dict | None:
+    """Judge the job from the hiring system's record of it; None when it has none or says no.
+
+    Used when the job's own page could not be judged. The record is asked like a page: its site's
+    robots.txt must allow it, and it counts against the company's cap.
+    """
+    if not entry.record:
+        return None
+    got = fetcher.get(name, entry.record)
+    if not got.ok:
+        return None
+    facts = judge_record(
+        entry.vendor, got.text, {"title": job.title, "company": job.company, "city": job.city}
+    )
+    return facts if facts["verdict"].startswith("VERIFIED") else None
+
+
 def _open_match(
     fetcher: Fetcher, name: str, job: Job, start: Start, entry: Entry, crawl: Crawl
 ) -> dict:
-    """Open the entry found, judge its page, and make the job's row."""
+    """Open the entry found, judge its page, and make the job's row.
+
+    A page that cannot be judged (it did not open, was drawn by JavaScript, or does not name
+    the company) gets a second chance from the job's record, when the hiring system has one.
+    """
     shared = {
         "route": " > ".join(crawl.route),
         "entries": len(crawl.entries),
         "found_url": entry.url,
     }
     got = fetcher.get(name, entry.url)
-    if not got.ok:
-        return _row(job, NOT_VERIFIED, start, page_verdict=got.reason, **shared)
-    facts = judge(
-        {"title": job.title, "company": job.company, "city": job.city}, got.text, got.final_url
+    facts = (
+        judge(
+            {"title": job.title, "company": job.company, "city": job.city},
+            got.text,
+            got.final_url,
+        )
+        if got.ok
+        else None
     )
-    outcome = FOUND if facts["verdict"].startswith("VERIFIED") else NOT_VERIFIED
-    return _row(
-        job, outcome, start, page_verdict=facts["verdict"], city_ok=facts["city_ok"],
+    verdict = facts["verdict"] if facts else got.reason
+    if not verdict.startswith("VERIFIED") and (
+        recorded := _judge_by_record(fetcher, name, job, entry)
+    ):
+        return result_row(
+            job, FOUND, start, page_verdict=recorded["verdict"], city_ok=recorded["city_ok"],
+            note=f"{RECORD_NOTE} (page: {verdict})", **shared,
+        )  # fmt: skip
+    if facts is None:
+        return result_row(job, NOT_VERIFIED, start, page_verdict=got.reason, **shared)
+    outcome = FOUND if verdict.startswith("VERIFIED") else NOT_VERIFIED
+    return result_row(
+        job, outcome, start, page_verdict=verdict, city_ok=facts["city_ok"],
         apply=facts["apply"], apply_methods=facts["apply_methods"], jsonld=facts["jsonld"],
         **shared,
     )  # fmt: skip
@@ -538,7 +452,7 @@ def search_company(
     by one more level of pages, until all are found or there is nothing more to read.
     """
     if start is None:
-        return [_row(job, NO_START, None) for job in jobs]
+        return [result_row(job, NO_START, None) for job in jobs]
     crawl = Crawl(fetcher, name, start)
     rows: list[dict[str, Any]] = []
     pending = list(jobs)
@@ -559,7 +473,7 @@ def search_company(
     for job in pending:
         outcome = NOT_LISTED if crawl.entries else UNREADABLE
         rows.append(
-            _row(
+            result_row(
                 job,
                 outcome,
                 start,
@@ -592,12 +506,18 @@ def unsolved_jobs(rows_files: list[Path], verified: set[tuple[str, str]]) -> lis
     """The jobs of the row files that `verify_pages.py` did not confirm."""
     jobs: list[Job] = []
     for path in rows_files:
-        origin = "arbeitnow" if "arbeitnow" in path.name else "linkedin"
+        # `<source>_rows.csv` names its source; any other file name is read as the alerts
+        origin = (
+            path.name.removesuffix("_rows.csv") if path.name.endswith("_rows.csv") else "linkedin"
+        )
         with path.open(newline="", encoding="utf-8") as handle:
             for row in csv.DictReader(handle):
                 job_id = row["linkedin_job_id"]
                 if (origin, job_id) not in verified:
-                    jobs.append(Job(job_id, origin, row["title"], row["company"], row["city"]))
+                    board_url = (row.get("board_url") or "").strip()
+                    jobs.append(
+                        Job(job_id, origin, row["title"], row["company"], row["city"], board_url)
+                    )
     return jobs
 
 
@@ -681,9 +601,6 @@ def main() -> int:
                     f"[{number}/{len(todo)}] {row['origin']:9s} {route:24s} {row['outcome']}",
                     flush=True,
                 )
-            if fetcher.stopped:
-                print("two answers of 429: stopping")
-                break
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=FIELDS)

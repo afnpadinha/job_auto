@@ -12,8 +12,11 @@ import httpx
 import pytest
 from verify_pages import (
     Robots,
+    SiteLimits,
     candidates,
     check,
+    company_named,
+    host_of,
     job_postings,
     judge,
     norm,
@@ -462,6 +465,20 @@ def test_the_best_employer_looking_result_of_each_job_is_the_candidate(tmp_path:
     assert found[0]["city"] == "Berlin"
 
 
+def test_candidates_read_the_sources_they_are_given_from_their_own_files(tmp_path: Path) -> None:
+    """Candidates read the sources they are given from their own files."""
+    rows = [{"linkedin_job_id": "h1", "title": "Dev", "company": "Acme", "city": "Remote"}]
+    results = [result("h1", 1, "ATS", "yes", "https://ats.test/h1")]
+    write_csv(tmp_path / "himalayas_rows.csv", rows)
+    write_csv(tmp_path / "himalayas_results.csv", results)
+
+    found = candidates(out_dir=tmp_path, rows_dir=tmp_path, origins=["himalayas"])
+
+    assert [(c["origin"], c["id"], c["url"]) for c in found] == [
+        ("himalayas", "h1", "https://ats.test/h1")
+    ]
+
+
 # ---- the report ------------------------------------------------------------------------------
 
 
@@ -493,3 +510,62 @@ def test_the_summary_counts_opened_skipped_and_verified_pages() -> None:
     assert "link 2, application form 0, email 2, none 0" in text
     assert "any form tag, the old and looser measure: 2" in text
     assert "linkedin" in text
+
+
+# ---- 429 counting shared by the steps ------------------------------------------------------
+
+
+def test_a_site_is_blocked_after_as_many_429s_as_allowed_and_only_that_site() -> None:
+    """A site is blocked after as many 429s as allowed and only that site."""
+    limits = SiteLimits(maximum=2)
+
+    limits.record("a.test")
+    assert not limits.blocked("a.test")
+    limits.record("a.test")
+
+    assert limits.blocked("a.test")
+    assert not limits.blocked("b.test")
+
+
+def test_the_default_allows_two_429s() -> None:
+    """The default allows two 429s."""
+    limits = SiteLimits()
+    limits.record("a.test")
+
+    assert not limits.blocked("a.test")
+    limits.record("a.test")
+    assert limits.blocked("a.test")
+
+
+@pytest.mark.parametrize(
+    ("url", "host"),
+    [
+        ("https://Jobs.Lever.co/acme/1?x=1", "jobs.lever.co"),
+        ("not a link", ""),
+        ("", ""),
+        ("/a/b", ""),
+    ],
+)
+def test_the_host_of_an_address(url: str, host: str) -> None:
+    """The host of an address."""
+    assert host_of(url) == host
+
+
+# ---- the company's name in a text ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("company", "text", "expected"),
+    [
+        ("Acme GmbH", "we are acme and we build", True),  # the legal form is not needed
+        ("Acme GmbH", "we build things", False),
+        ("Trusted Shops", "trustedshops is hiring", True),  # spaces do not matter
+        ("Auto 1", "auto1 group", True),
+        ("GmbH", "gmbh", True),  # only a legal form: the whole name is used
+        ("", "anything", False),
+        ("   ", "anything", False),
+    ],
+)
+def test_the_company_named_in_a_text(company: str, text: str, expected: bool) -> None:
+    """The company named in a text."""
+    assert company_named(company, text) is expected
