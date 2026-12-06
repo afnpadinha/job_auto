@@ -6,7 +6,7 @@ def test_schema_creates_all_tables(db: psycopg.Connection) -> None:
         "SELECT count(*) FROM information_schema.tables "
         "WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"
     ).fetchone()
-    assert row == (23,)
+    assert row == (25,)
 
 
 def test_can_write_and_read_a_row(db: psycopg.Connection) -> None:

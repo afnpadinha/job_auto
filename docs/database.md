@@ -74,7 +74,7 @@ erDiagram
     text about
     company_type company_type
     company_stage stage
-    size_band size_band
+    company_size company_size
     int founded_year
     jsonb funding
   }
@@ -111,6 +111,25 @@ erDiagram
     job_status status
     int extraction_attempts
     text last_error
+  }
+  JOB_FETCHES {
+    int id PK
+    int source_run_id FK
+    int job_id FK
+    text url UK
+    jsonb raw
+    timestamptz fetched_at
+    extraction_status extraction_status
+    int extraction_attempts
+    text last_error
+  }
+  JOB_LISTINGS {
+    int id PK
+    int source_id FK
+    int job_id FK
+    text listing_url
+    timestamptz first_seen
+    timestamptz last_seen
   }
   SOURCES {
     int id PK
@@ -231,6 +250,10 @@ erDiagram
   SOURCES ||--o{ SOURCE_RUNS : "checked in"
   SOURCE_RUNS |o--o{ JOBS : "found"
   SOURCES ||--o{ JOBS : "posted on"
+  SOURCE_RUNS |o--o{ JOB_FETCHES : "fetched in"
+  JOBS |o--o{ JOB_FETCHES : "read from"
+  SOURCES ||--o{ JOB_LISTINGS : "shown on"
+  JOBS ||--o{ JOB_LISTINGS : "listed as"
   SOURCES ||--o{ LEADS : "reported by"
   SOURCE_RUNS |o--o{ LEADS : "found"
   JOBS |o--o{ CLASSIFICATIONS : "gets"
@@ -272,7 +295,7 @@ Fixed lists. Postgres rejects any value not listed. Add a value with `ALTER TYPE
 |---|---|---|
 | `work_mode` | onsite, hybrid, remote | jobs, work_experiences |
 | `employment_type` | full_time, part_time, internship, working_student, freelance | jobs, work_experiences |
-| `job_status` | new, extraction_failed, classified, reviewed, applied, archived | jobs |
+| `job_status` | needs_text, new, extraction_failed, classified, reviewed, applied, archived | jobs |
 | `decision` | yes, no | decisions |
 | `importance` | required, nice_to_have | job_skills |
 | `application_status` | applied, interview, offer, rejected, ghosted | applications |
@@ -285,11 +308,12 @@ Fixed lists. Postgres rejects any value not listed. Add a value with `ALTER TYPE
 | `target_type` | job, lead | learned_rules, prompts, prompt_rules |
 | `company_type` | startup, scaleup, corporate, agency, public_sector, nonprofit | companies |
 | `company_stage` | pre_seed, seed, series_a, series_b, series_c_plus, bootstrapped, public | companies |
-| `size_band` | 1_10, 11_50, 51_200, 201_1000, 1000_plus | companies |
+| `company_size` | 1_10, 11_50, 51_200, 201_1000, 1000_plus | companies |
 | `rule_kind` | filter, guidance | learned_rules |
 | `rule_status` | proposed, active, disabled | learned_rules |
 | `prompt_status` | draft, active, retired | prompts |
 | `run_error_type` | http_error, blocked, timeout, network, bad_response, other | source_runs |
+| `extraction_status` | pending, done, failed | job_fetches |
 
 ---
 
@@ -410,7 +434,7 @@ Facts about a company only. Your pursuit of it lives in `leads`.
 | about | text | | fetched site text, used for cover letter hooks |
 | company_type | company_type | indexed | startup, scaleup, corporate, agency... |
 | stage | company_stage | a stage other than `public` needs `company_type` startup or scaleup (an empty type is refused); `public` is allowed for any company | funding stage; null for private established companies. Whoever sets a stage sets the type in the same step. Only clear contradictions are refused: a startup is never `series_c_plus`, a scaleup is never `pre_seed` or `seed`. `series_a`, `series_b` and `bootstrapped` fit both types |
-| size_band | size_band | | headcount range |
+| company_size | company_size | | headcount range |
 | founded_year | smallint | 1000-2100 | |
 | funding | jsonb | NN, default `[]` | `[{round, amount, date, source}]` |
 | created_at, updated_at | timestamptz | NN | |
@@ -481,7 +505,7 @@ One row per posting found.
 | extraction_attempts | smallint | NN, default 0 | retry counter |
 | last_error | text | | |
 
-- **Check:** unless `status = extraction_failed`, the job must have `company_id`, `title` and `description`.
+- **Check:** unless `status = extraction_failed`, the job must have `company_id` and `title`, and a `description` too, except when `status = needs_text`.
 - **FK** `(source_run_id, source_id)` → `source_runs(id, source_id)`: a job can't claim a run from a different source.
 
 **One entry per job.** The goal is one row per job. Whenever we can reach the company's own page for a posting, that page becomes `url`, and the unique index stops a second row for the same job, whichever board it came from. Duplicate detection below is the fallback for postings we cannot trace to the company's page (the company only posts on the board, or its site is out of reach).
@@ -496,9 +520,51 @@ One row per posting found.
 
 A duplicate keeps its row, points to the original through `duplicate_of`, and is hidden from review. Decisions and applications go on the original.
 
-**Status flow:** `new` → `classified` → `reviewed` → `applied` → `archived`, or `extraction_failed` when parsing fails. It's updated in the same transaction as the row that causes the change.
+**Status flow:** `needs_text` → `new` → `classified` → `reviewed` → `applied` → `archived`. `needs_text` means we know the job (title, company) but not its text yet: the pipeline keeps looking for it and asks you if it can't find it. Once the text arrives the job becomes `new`. `archived` can happen at any point. `extraction_failed` is a leftover that goes away when `job_fetches` takes over recording failures. It's updated in the same transaction as the row that causes the change.
 
 **Relationships:** belongs to one company and one source. Has many `job_skills`, `classifications`, `resumes`. Has zero or one `decisions` row and zero or one `applications` row. Can be the job a lead converted into.
+
+### `job_fetches`
+Staging: one row per **individual posting** we fetched, saved exactly as it arrived, before it is read. The job it becomes is filled in afterwards.
+
+| Column | Type | Constraints | Meaning |
+|---|---|---|---|
+| id | bigint | PK | |
+| source_run_id | bigint | FK → source_runs | the latest run that fetched it; null if pasted by hand |
+| job_id | bigint | FK → jobs | the job it became; empty until then, and stays empty if the posting can't be read |
+| url | text | UQ | the posting's link on its source; null only for pasted text without a link |
+| raw | jsonb | NN | original payload or `{"html": ...}` |
+| fetched_at | timestamptz | NN | |
+| extraction_status | extraction_status | NN, default pending | `pending` = not read yet, `done` = read, `failed` = could not be read |
+| extraction_attempts | smallint | NN, default 0 | retry counter |
+| last_error | text | | |
+
+- **Check:** `extraction_status = done` needs a `job_id`: a posting that was read has become a job.
+- **Seeing the same posting again** updates its row (one row per `url`), it does not add another.
+- A job that has fetches, or a run that has fetches, cannot be deleted while those fetch rows exist (no cascade).
+- **This table is cleaned for maintenance:** every row whose `fetched_at` is more than 30 days old is deleted, whatever its `extraction_status` (`done`, `failed` or `pending`). A failed posting is therefore retried for at most 30 days after it was last fetched. The cleanup is a routine that runs by itself in the worker loop; how often is still open. What the pipeline remembers for good lives elsewhere: the job and `job_listings` (a posting whose fetch row was cleaned is still recognised by its listing).
+- Index on `(fetched_at)` where `extraction_status <> done` is the retry queue.
+- **Not used by the code yet.** The pipeline still saves into `jobs` (raw, extraction status and attempts). Moving that here is a later step, after which those columns leave `jobs`.
+
+**Relationships:** belongs to zero or one `source_runs` row and zero or one `jobs` row. A job has zero or many fetches.
+
+### `job_listings`
+Where each source showed a job and when we saw it. Replaces `jobs.source_urls`.
+
+| Column | Type | Constraints | Meaning |
+|---|---|---|---|
+| id | bigint | PK | |
+| source_id | bigint | NN, FK → sources | the source that showed it |
+| job_id | bigint | NN, FK → jobs, cascade | the job |
+| listing_url | text | NN | the job's link on that source |
+| first_seen | timestamptz | NN, default now | |
+| last_seen | timestamptz | NN, default now, ≥ `first_seen` | moves forward each time the source shows it again |
+
+- **Unique** `(source_id, listing_url)`: one link is stored once per source.
+- One job can be listed on many sources. Feeds "also on".
+- **Not used by the code yet,** like `job_fetches`: the pipeline still writes `jobs.source_urls`.
+
+**Relationships:** belongs to one source and one job.
 
 ### `job_skills`
 What each job asks for. Extracted by the LLM and mapped onto `skills`.
@@ -720,6 +786,10 @@ What you actually sent, and what happened next. One per job.
 | sources | source_runs | 1 → many | `source_runs.source_id` |
 | sources | jobs / leads | 1 → many | `source_id` |
 | source_runs | jobs / leads | 0..1 → many | `(source_run_id, source_id)` |
+| source_runs | job_fetches | 0..1 → many | `job_fetches.source_run_id` |
+| jobs | job_fetches | 0..1 → many | `job_fetches.job_id` |
+| sources | job_listings | 1 → many | `job_listings.source_id` |
+| jobs | job_listings | 1 → many | `job_listings.job_id` |
 | jobs | leads | 0..1 → many | `leads.job_id` (conversion) |
 | jobs / leads | classifications | 1 → many | `job_id` or `lead_id` |
 | jobs / leads | decisions | 1 → 0..1 | `job_id` or `lead_id`, unique |

@@ -15,7 +15,9 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 -- ---------------------------------------------------------------------
 CREATE TYPE work_mode          AS ENUM ('onsite', 'hybrid', 'remote');
 CREATE TYPE employment_type    AS ENUM ('full_time', 'part_time', 'internship', 'working_student', 'freelance');
-CREATE TYPE job_status         AS ENUM ('new', 'extraction_failed', 'classified', 'reviewed', 'applied', 'archived');
+-- needs_text: we know the job (title, company) but not its text yet; the pipeline keeps looking for it.
+-- extraction_failed is a leftover: the failure moves to job_fetches.extraction_status and this value goes with it.
+CREATE TYPE job_status         AS ENUM ('needs_text', 'new', 'extraction_failed', 'classified', 'reviewed', 'applied', 'archived');
 CREATE TYPE decision           AS ENUM ('yes', 'no');
 CREATE TYPE importance         AS ENUM ('required', 'nice_to_have');
 CREATE TYPE application_status AS ENUM ('applied', 'interview', 'offer', 'rejected', 'ghosted');
@@ -28,12 +30,14 @@ CREATE TYPE fetch_method       AS ENUM ('api', 'rss', 'scrape', 'email', 'ats', 
 CREATE TYPE target_type        AS ENUM ('job', 'lead');
 CREATE TYPE company_type       AS ENUM ('startup', 'scaleup', 'corporate', 'agency', 'public_sector', 'nonprofit');
 CREATE TYPE company_stage      AS ENUM ('pre_seed', 'seed', 'series_a', 'series_b', 'series_c_plus', 'bootstrapped', 'public');
-CREATE TYPE size_band          AS ENUM ('1_10', '11_50', '51_200', '201_1000', '1000_plus');
+CREATE TYPE company_size       AS ENUM ('1_10', '11_50', '51_200', '201_1000', '1000_plus');
 CREATE TYPE rule_kind          AS ENUM ('filter', 'guidance');
 CREATE TYPE rule_status        AS ENUM ('proposed', 'active', 'disabled');
 CREATE TYPE prompt_status      AS ENUM ('draft', 'active', 'retired');
 -- Why a whole source run failed. 'blocked' = 403/429, the site refuses the scout.
 CREATE TYPE run_error_type     AS ENUM ('http_error', 'blocked', 'timeout', 'network', 'bad_response', 'other');
+-- Where a fetched posting is in being read: pending = not read yet, done = read, failed = could not be read.
+CREATE TYPE extraction_status  AS ENUM ('pending', 'done', 'failed');
 
 
 -- ---------------------------------------------------------------------
@@ -156,7 +160,7 @@ CREATE TABLE companies (
   -- "Startup" is a fact that changes over time, so it's a column, not a separate table.
   company_type company_type,
   stage        company_stage,
-  size_band    size_band,
+  company_size company_size,
   founded_year smallint CHECK (founded_year BETWEEN 1000 AND 2100),
   funding     jsonb NOT NULL DEFAULT '[]',   -- rounds as reported: [{round, amount, date, source}]
   created_at  timestamptz NOT NULL DEFAULT now(),
@@ -235,9 +239,11 @@ CREATE TABLE jobs (
   -- A JSON object of source name -> link, with text values only.
   CHECK (jsonb_typeof(source_urls) = 'object'
          AND NOT jsonb_path_exists(source_urls, 'strict $.* ? (@.type() != "string")')),
-  -- Minimum to count as a job. Anything less must be marked extraction_failed.
+  -- Minimum to count as a job. Anything less must be marked extraction_failed. A needs_text job
+  -- is the one case that may lack a description: its title and company are all we know so far.
   CHECK (status = 'extraction_failed'
-         OR (company_id IS NOT NULL AND title IS NOT NULL AND description IS NOT NULL)),
+         OR (company_id IS NOT NULL AND title IS NOT NULL
+             AND (description IS NOT NULL OR status = 'needs_text'))),
   -- The run must belong to the same source:
   FOREIGN KEY (source_run_id, source_id) REFERENCES source_runs(id, source_id)
 );
@@ -248,6 +254,41 @@ CREATE INDEX jobs_posted_idx  ON jobs (posted_at DESC);
 CREATE INDEX jobs_company_hash_idx ON jobs (company_id, description_hash);
 CREATE INDEX jobs_description_trgm ON jobs USING gin (description gin_trgm_ops);
 CREATE INDEX jobs_duplicate_of_idx ON jobs (duplicate_of);
+
+-- Staging: one row per individual posting we fetched, saved exactly as it arrived, before it is
+-- read. The job it becomes is filled in later, so job_id is empty until then (and stays empty if
+-- the posting can't be read). Seeing the same posting again updates this row, not a new one.
+CREATE TABLE job_fetches (
+  id                  bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  source_run_id       bigint REFERENCES source_runs(id),   -- the latest run that fetched it; null if pasted by hand
+  job_id              bigint REFERENCES jobs(id),   -- no cascade: a job that has fetches is never deleted
+  url                 text UNIQUE,                  -- the posting's link on its source; null only for pasted text without a link
+  raw                 jsonb NOT NULL,               -- original payload or {"html": "..."}
+  fetched_at          timestamptz NOT NULL DEFAULT now(),
+  extraction_status   extraction_status NOT NULL DEFAULT 'pending',
+  extraction_attempts smallint NOT NULL DEFAULT 0,
+  last_error          text,
+  -- A posting that was read must have become a job.
+  CHECK (extraction_status <> 'done' OR job_id IS NOT NULL)
+);
+CREATE INDEX job_fetches_run_idx ON job_fetches (source_run_id);
+CREATE INDEX job_fetches_job_idx ON job_fetches (job_id);
+-- The retry queue: postings still waiting to be read, or that failed.
+CREATE INDEX job_fetches_unread_idx ON job_fetches (fetched_at) WHERE extraction_status <> 'done';
+
+-- Where each source showed a job, and when we saw it. Replaces jobs.source_urls. One job can have a
+-- listing on many sources; the same link is stored once per source.
+CREATE TABLE job_listings (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  source_id   bigint NOT NULL REFERENCES sources(id),
+  job_id      bigint NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  listing_url text NOT NULL,
+  first_seen  timestamptz NOT NULL DEFAULT now(),
+  last_seen   timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (source_id, listing_url),
+  CHECK (last_seen >= first_seen)
+);
+CREATE INDEX job_listings_job_idx ON job_listings (job_id);
 
 -- What each job asks for. skill_id must exist in skills first.
 CREATE TABLE job_skills (

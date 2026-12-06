@@ -34,8 +34,8 @@ def unique_name(prefix: str) -> str:
 
 
 COMPANY_SQL = """
-    INSERT INTO companies (name, company_type, stage, size_band, founded_year)
-    VALUES (%(name)s, %(company_type)s, %(stage)s, %(size_band)s, %(founded_year)s)
+    INSERT INTO companies (name, company_type, stage, company_size, founded_year)
+    VALUES (%(name)s, %(company_type)s, %(stage)s, %(company_size)s, %(founded_year)s)
     RETURNING id
 """
 
@@ -45,7 +45,7 @@ def company_values(**changes: Any) -> dict[str, Any]:
         "name": unique_name("company"),
         "company_type": None,
         "stage": None,
-        "size_band": None,
+        "company_size": None,
         "founded_year": None,
     }
     return base | changes
@@ -204,7 +204,7 @@ def test_valid_stage_and_type_combinations_are_accepted(
     db.execute(COMPANY_SQL, company_values(stage=stage, company_type=company_type))
 
 
-@pytest.mark.parametrize("column", ["company_type", "stage", "size_band"])
+@pytest.mark.parametrize("column", ["company_type", "stage", "company_size"])
 def test_a_company_enum_column_refuses_an_unknown_value(
     db: psycopg.Connection, column: str
 ) -> None:
@@ -482,6 +482,19 @@ def test_an_extraction_failed_job_may_miss_company_title_and_description(
     db: psycopg.Connection,
 ) -> None:
     add_job(db, status="extraction_failed", company_id=None, title=None, description=None)
+
+
+def test_a_needs_text_job_may_miss_its_description(db: psycopg.Connection) -> None:
+    add_job(db, status="needs_text", description=None)
+
+
+@pytest.mark.parametrize("missing", ["company_id", "title"])
+def test_a_needs_text_job_still_needs_a_company_and_title(
+    db: psycopg.Connection, missing: str
+) -> None:
+    rejects(
+        db, errors.CheckViolation, JOB_SQL, job_values(db, status="needs_text", **{missing: None})
+    )
 
 
 @pytest.mark.parametrize("column", ["work_mode", "employment_type", "status"])

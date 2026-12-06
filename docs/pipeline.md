@@ -125,7 +125,7 @@ The minimum to count as a job is company, title and description. The database re
 |---|---|
 | Who | LLM, only for companies seen for the first time |
 | Reads | the company's website and About page |
-| Writes | `companies.about`, `company_type`, `stage`, `size_band`, `founded_year`, `careers_url` |
+| Writes | `companies.about`, `company_type`, `stage`, `company_size`, `founded_year`, `careers_url` |
 | Rules | `stage` only for startups and scaleups, except `public` (any listed company). A 200-year-old private company gets no stage. Unknown values stay empty |
 
 ### 5. Extract skills
