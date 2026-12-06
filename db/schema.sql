@@ -155,6 +155,9 @@ CREATE TABLE companies (
   name        text NOT NULL,
   website     text,
   careers_url text,
+  -- Every other name the company is known by ("Keywords Intl1" on one board, "Keywords Studios"
+  -- on another). No name or alias may belong to two companies: see companies_names_unique below.
+  aliases     text[] NOT NULL DEFAULT '{}',
   about       text,                          -- fetched site text, used for cover letter hooks
   -- Filled by the LLM from the website and funding news; null = unknown.
   -- "Startup" is a fact that changes over time, so it's a column, not a separate table.
@@ -177,6 +180,58 @@ CREATE TABLE companies (
 );
 CREATE UNIQUE INDEX companies_name_lower_uq ON companies (lower(name));
 CREATE INDEX companies_type_idx ON companies (company_type);
+
+-- A unique index cannot make the elements of an array unique, so a trigger does it: a company's
+-- name and aliases, ignoring case and outer spaces, must not appear among the name or aliases of
+-- any other company, nor twice in its own list. The advisory lock is taken per name, in sorted
+-- order (so two transactions never wait on each other in a circle), and held until the
+-- transaction ends: two transactions that add the same name run one after the other, and the
+-- second sees the first's company when it checks.
+CREATE FUNCTION companies_names_unique() RETURNS trigger AS $$
+DECLARE
+  names         text[];
+  aliases_lower text[];
+  one           text;
+BEGIN
+  -- No name is the NOT NULL rule's to refuse, with its own error.
+  IF NEW.name IS NULL THEN
+    RETURN NEW;
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM unnest(NEW.aliases) AS a WHERE a IS NULL OR btrim(a) = '') THEN
+    RAISE EXCEPTION 'an alias of company "%" is empty', NEW.name
+      USING ERRCODE = 'check_violation';
+  END IF;
+
+  SELECT coalesce(array_agg(lower(btrim(a))), '{}') INTO aliases_lower FROM unnest(NEW.aliases) AS a;
+  names := array_append(aliases_lower, lower(btrim(NEW.name)));
+
+  IF cardinality(names) <> (SELECT count(DISTINCT x) FROM unnest(names) AS x) THEN
+    RAISE EXCEPTION 'company "%" lists the same name twice (its name counts as one)', NEW.name
+      USING ERRCODE = 'unique_violation';
+  END IF;
+
+  FOR one IN SELECT DISTINCT x FROM unnest(names) AS x ORDER BY x LOOP
+    PERFORM pg_advisory_xact_lock(hashtext('company_name:' || one));
+  END LOOP;
+
+  -- A name equal to another company's name is not checked here: companies_name_lower_uq refuses
+  -- it, and `INSERT ... ON CONFLICT DO NOTHING` relies on that being the only thing that refuses.
+  IF EXISTS (
+    SELECT 1 FROM companies c
+    WHERE c.id IS DISTINCT FROM NEW.id
+      AND (lower(btrim(c.name)) = ANY (aliases_lower)
+           OR EXISTS (SELECT 1 FROM unnest(c.aliases) AS a WHERE lower(btrim(a)) = ANY (names)))
+  ) THEN
+    RAISE EXCEPTION 'a name of company "%" already belongs to another company', NEW.name
+      USING ERRCODE = 'unique_violation';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER companies_names_unique
+  BEFORE INSERT OR UPDATE OF name, aliases ON companies
+  FOR EACH ROW EXECUTE FUNCTION companies_names_unique();
 
 -- The scout's to-do list: every place it checks, and how.
 -- The worker reads the active rows each run. Each one still needs a parser module in code.

@@ -426,6 +426,7 @@ Facts about a company only. Your pursuit of it lives in `leads`.
 | id | bigint | PK | |
 | name | text | NN, UQ case-insensitive | |
 | website, careers_url | text | | where to look |
+| aliases | text[] | NN, default `{}` | every other name the company is known by, e.g. "Keywords Intl1" on one board and "Keywords Studios" on another. `name` stays the first name seen. No name or alias may belong to two companies, ignoring case and outer spaces, nor appear twice in one company's own list, and an alias cannot be empty: trigger `companies_names_unique` refuses it (a unique index cannot do this for the elements of an array). The trigger takes an advisory lock per name until the transaction ends, so two transactions adding the same name run one after the other. A name equal to another company's *name* is left to `companies_name_lower_uq`, so `INSERT ... ON CONFLICT DO NOTHING` still works |
 | about | text | | fetched site text, used for cover letter hooks |
 | company_type | company_type | indexed | startup, scaleup, corporate, agency... |
 | stage | company_stage | a stage other than `public` needs `company_type` startup or scaleup (an empty type is refused); `public` is allowed for any company | funding stage; null for private established companies. Whoever sets a stage sets the type in the same step. Only clear contradictions are refused: a startup is never `series_c_plus`, a scaleup is never `pre_seed` or `seed`. `series_a`, `series_b` and `bootstrapped` fit both types |
