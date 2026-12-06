@@ -18,6 +18,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from job_scout.pipeline.dedupe import description_hash
+from job_scout.sources.links import clean_link
 from job_scout.sources.models import JobPosting, ParseFailure
 
 
@@ -88,7 +89,7 @@ def _stage_posting(
 def _link_of(raw: Any) -> str | None:
     """Return the posting's link from its raw payload, or None if it has no usable one."""
     url = raw.get("url") if isinstance(raw, dict) else None
-    return url if isinstance(url, str) else None
+    return clean_link(url) if isinstance(url, str) else None
 
 
 def _stage_failure(conn: psycopg.Connection, failure: ParseFailure, run_id: int) -> None:

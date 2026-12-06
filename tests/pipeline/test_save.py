@@ -425,3 +425,33 @@ def test_a_known_link_with_new_text_stays_the_job_it_was(db: psycopg.Connection)
         ("Build things.\n\nShip them.",)
     ]
     assert count_jobs(db) == 1
+
+
+def test_the_same_job_with_tracking_parameters_is_one_job_with_one_link(
+    db: psycopg.Connection,
+) -> None:
+    source_id, run_id = add_source(db)
+
+    first = save_posting(
+        db, posting("https://x.test/jobs/1?utm_source=linkedin"), source_id, run_id
+    )
+    second = save_posting(
+        db, posting("https://x.test/jobs/1/?utm_source=indeed#top"), source_id, run_id
+    )
+
+    assert (first, second) == (True, False)
+    assert db.execute("SELECT apply_url FROM jobs").fetchall() == [("https://x.test/jobs/1",)]
+
+
+def test_a_failed_read_is_staged_under_the_cleaned_link_so_a_good_read_finds_it(
+    db: psycopg.Connection,
+) -> None:
+    source_id, run_id = add_source(db)
+    raw = {"url": "https://x.test/jobs/1?utm_source=a"}
+    save_failure(db, ParseFailure(raw=raw, reason="description: Field required"), run_id)
+
+    save_posting(db, posting("https://x.test/jobs/1"), source_id, run_id)
+
+    assert db.execute("SELECT url, extraction_status FROM job_fetches").fetchall() == [
+        ("https://x.test/jobs/1", "done")
+    ]

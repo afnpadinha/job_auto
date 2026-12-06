@@ -4,7 +4,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
+from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError, field_validator
+
+from job_scout.sources.links import clean_link
 
 # These literals mirror the enums in db/schema.sql; the database rejects anything else too.
 WorkMode = Literal["onsite", "hybrid", "remote"]
@@ -28,6 +30,12 @@ class JobPosting(BaseModel):
     employment_type: EmploymentType | None = None
     posted_at: datetime | None = None
     raw: dict[str, Any]  # the source's original payload, always kept
+
+    @field_validator("url")
+    @classmethod
+    def _clean_url(cls, url: str | None) -> str | None:
+        """Keep the link without tracking parameters, so one job has one link."""
+        return clean_link(url)
 
 
 @dataclass(frozen=True)
