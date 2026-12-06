@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 
 # These literals mirror the enums in db/schema.sql; the database rejects anything else too.
 WorkMode = Literal["onsite", "hybrid", "remote"]
@@ -44,3 +44,13 @@ class ParseResult:
 
     postings: list[JobPosting]
     failures: list[ParseFailure]
+
+
+def describe_failure(error: Exception) -> str:
+    """Short, readable reason for a posting that could not be read, for `ParseFailure.reason`."""
+    if isinstance(error, ValidationError):
+        return "; ".join(
+            f"{'.'.join(str(part) for part in problem['loc'])}: {problem['msg']}"
+            for problem in error.errors()
+        )
+    return f"not a valid posting ({type(error).__name__})"

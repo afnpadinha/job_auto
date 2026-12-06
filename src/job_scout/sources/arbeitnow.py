@@ -11,7 +11,13 @@ from pydantic import ValidationError
 
 from job_scout.sources.errors import FetchError
 from job_scout.sources.http import get_json
-from job_scout.sources.models import EmploymentType, JobPosting, ParseFailure, ParseResult
+from job_scout.sources.models import (
+    EmploymentType,
+    JobPosting,
+    ParseFailure,
+    ParseResult,
+    describe_failure,
+)
 from job_scout.text import html_to_text
 
 # Only labels that clearly name an employment type. Arbeitnow mixes German, English and
@@ -83,7 +89,7 @@ def parse_arbeitnow(payload: dict[str, Any]) -> ParseResult:
         try:
             postings.append(_to_posting(item))
         except (ValidationError, TypeError, AttributeError) as error:
-            failures.append(ParseFailure(raw=item, reason=_describe(error)))
+            failures.append(ParseFailure(raw=item, reason=describe_failure(error)))
     return ParseResult(postings=postings, failures=failures)
 
 
@@ -129,13 +135,3 @@ def _posted_at(created_at: object) -> datetime | None:
         return datetime.fromtimestamp(created_at, tz=UTC)
     except (OverflowError, OSError, ValueError):  # which one depends on how far out of range
         return None
-
-
-def _describe(error: Exception) -> str:
-    """Short, readable reason for a posting that could not be read."""
-    if isinstance(error, ValidationError):
-        return "; ".join(
-            f"{'.'.join(str(part) for part in problem['loc'])}: {problem['msg']}"
-            for problem in error.errors()
-        )
-    return f"not a valid posting ({type(error).__name__})"
