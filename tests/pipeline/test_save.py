@@ -295,3 +295,180 @@ def test_a_second_failure_for_the_same_url_changes_nothing(db: psycopg.Connectio
     assert save_failure(db, again, source_id, run_id) is False
 
     assert db.execute("SELECT last_error FROM jobs").fetchone() == ("description: Field required",)
+
+
+# ---- staging: job_fetches and job_listings ---------------------------------------------------
+
+URL = "https://x.test/jobs/1"
+FETCHES_SQL = (
+    "SELECT source_run_id, job_id, raw, extraction_status, extraction_attempts, last_error, url "
+    "FROM job_fetches ORDER BY id"
+)
+
+
+def add_finished_run(db: psycopg.Connection, source_id: int) -> int:
+    """A second run of the source. It is finished, so it does not clash with the open one."""
+    row = db.execute(
+        "INSERT INTO source_runs (source_id, finished_at) VALUES (%s, now()) RETURNING id",
+        (source_id,),
+    ).fetchone()
+    assert row is not None
+    return row[0]
+
+
+def fetches(db: psycopg.Connection) -> list[tuple]:
+    return db.execute(FETCHES_SQL).fetchall()
+
+
+def job_id_of(db: psycopg.Connection, url: str) -> int:
+    row = db.execute("SELECT id FROM jobs WHERE url = %s", (url,)).fetchone()
+    assert row is not None
+    return row[0]
+
+
+def count_listings(db: psycopg.Connection) -> int:
+    row = db.execute("SELECT count(*) FROM job_listings").fetchone()
+    assert row is not None
+    return row[0]
+
+
+def test_save_posting_stages_the_raw_payload_linked_to_its_job(db: psycopg.Connection) -> None:
+    source_id, run_id = add_source(db)
+
+    save_posting(db, posting(), source_id, run_id)
+
+    assert fetches(db) == [
+        (run_id, job_id_of(db, URL), posting().raw, "done", 0, None, URL),
+    ]
+
+
+def test_save_posting_lists_the_job_on_its_source(db: psycopg.Connection) -> None:
+    source_id, run_id = add_source(db)
+
+    save_posting(db, posting(), source_id, run_id)
+
+    row = db.execute(
+        "SELECT source_id, job_id, listing_url, first_seen <= last_seen FROM job_listings"
+    ).fetchone()
+    assert row == (source_id, job_id_of(db, URL), URL, True)
+
+
+def test_seeing_a_posting_again_updates_its_fetch_instead_of_adding_one(
+    db: psycopg.Connection,
+) -> None:
+    source_id, run_id = add_source(db)
+    save_posting(db, posting(), source_id, run_id)
+    db.execute("UPDATE job_fetches SET fetched_at = now() - interval '2 days'")
+    old_fetched_at = db.execute("SELECT fetched_at FROM job_fetches").fetchone()
+    later_run = add_finished_run(db, source_id)
+    changed = posting().model_copy(update={"raw": {"slug": "python-developer", "edited": True}})
+
+    assert save_posting(db, changed, source_id, later_run) is False  # the job is not new
+
+    [row] = fetches(db)
+    assert row == (later_run, job_id_of(db, URL), changed.raw, "done", 0, None, URL)
+    new_fetched_at = db.execute("SELECT fetched_at FROM job_fetches").fetchone()
+    assert old_fetched_at is not None
+    assert new_fetched_at is not None
+    assert new_fetched_at[0] > old_fetched_at[0]
+    assert count_jobs(db) == 1
+
+
+def test_seeing_a_posting_again_moves_last_seen_and_keeps_first_seen(
+    db: psycopg.Connection,
+) -> None:
+    source_id, run_id = add_source(db)
+    save_posting(db, posting(), source_id, run_id)
+    db.execute(
+        "UPDATE job_listings SET first_seen = now() - interval '3 days', "
+        "last_seen = now() - interval '2 days'"
+    )
+    before = db.execute("SELECT first_seen, last_seen FROM job_listings").fetchone()
+
+    save_posting(db, posting(), source_id, run_id)
+
+    after = db.execute("SELECT first_seen, last_seen FROM job_listings").fetchone()
+    assert before is not None
+    assert after is not None
+    assert after[0] == before[0]
+    assert after[1] > before[1]
+    assert count_listings(db) == 1
+
+
+def test_a_posting_without_a_link_is_staged_without_a_url_and_not_listed(
+    db: psycopg.Connection,
+) -> None:
+    source_id, run_id = add_source(db)
+
+    save_posting(db, posting(url=None), source_id, run_id)
+    save_posting(db, posting(url=None), source_id, run_id)  # no link: cannot be recognised
+
+    rows = fetches(db)
+    assert [(row[3], row[6]) for row in rows] == [("done", None), ("done", None)]
+    assert all(row[1] is not None for row in rows)  # each is linked to the job it made
+    assert count_jobs(db) == 2
+    assert count_listings(db) == 0
+
+
+def test_save_failure_stages_a_failed_fetch_linked_to_no_job(db: psycopg.Connection) -> None:
+    source_id, run_id = add_source(db)
+    raw = {"url": URL, "title": "No description here"}
+
+    save_failure(db, ParseFailure(raw=raw, reason="description: Field required"), source_id, run_id)
+
+    assert fetches(db) == [
+        (run_id, None, raw, "failed", 1, "description: Field required", URL),
+    ]
+    assert count_listings(db) == 0
+    assert count_jobs(db) == 1  # the placeholder job is still written, for now
+
+
+def test_each_failed_read_of_the_same_link_counts_one_more_attempt(
+    db: psycopg.Connection,
+) -> None:
+    source_id, run_id = add_source(db)
+    later_run = add_finished_run(db, source_id)
+    raw = {"url": URL}
+
+    save_failure(db, ParseFailure(raw=raw, reason="first reason"), source_id, run_id)
+    second = ParseFailure(raw=raw, reason="second reason")
+    # The placeholder job already exists, so nothing new is saved: only the fetch moves on.
+    assert save_failure(db, second, source_id, later_run) is False
+
+    assert fetches(db) == [(later_run, None, raw, "failed", 2, "second reason", URL)]
+
+
+def test_a_failed_read_never_downgrades_a_posting_that_was_read(db: psycopg.Connection) -> None:
+    source_id, run_id = add_source(db)
+    save_posting(db, posting(), source_id, run_id)
+    before = fetches(db)
+
+    save_failure(db, ParseFailure(raw={"url": URL}, reason="late failure"), source_id, run_id)
+
+    assert fetches(db) == before
+
+
+def test_a_failed_posting_that_now_reads_well_makes_the_same_fetch_done(
+    db: psycopg.Connection,
+) -> None:
+    source_id, run_id = add_source(db)
+    save_failure(db, ParseFailure(raw={"url": URL}, reason="oops"), source_id, run_id)
+    placeholder_id = job_id_of(db, URL)
+
+    assert save_posting(db, posting(), source_id, run_id) is True  # the placeholder is repaired
+
+    # One row, now done and linked to the repaired job; the failed attempt stays counted.
+    assert fetches(db) == [(run_id, placeholder_id, posting().raw, "done", 1, None, URL)]
+
+
+@pytest.mark.parametrize(
+    "raw", [{"title": "no link at all"}, "oops"], ids=["object without a url", "not an object"]
+)
+def test_a_failure_without_a_link_is_staged_without_a_url(
+    db: psycopg.Connection, raw: object
+) -> None:
+    source_id, run_id = add_source(db)
+
+    save_failure(db, ParseFailure(raw=raw, reason="unreadable"), source_id, run_id)
+
+    assert fetches(db) == [(run_id, None, raw, "failed", 1, "unreadable", None)]

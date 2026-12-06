@@ -50,6 +50,11 @@ def make_sources(test_db_url: str, schema_loaded: None) -> Iterator[MakeSources]
             )
         ]
         conn.execute(
+            "DELETE FROM job_fetches WHERE source_run_id IN (SELECT r.id FROM source_runs r "
+            "JOIN sources s ON s.id = r.source_id WHERE s.name LIKE %s)",
+            (f"{prefix}-%",),
+        )
+        conn.execute(
             "DELETE FROM jobs WHERE source_id IN (SELECT id FROM sources WHERE name LIKE %s)",
             (f"{prefix}-%",),
         )

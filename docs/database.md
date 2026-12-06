@@ -544,7 +544,8 @@ Staging: one row per **individual posting** we fetched, saved exactly as it arri
 - A job that has fetches, or a run that has fetches, cannot be deleted while those fetch rows exist (no cascade).
 - **This table is cleaned for maintenance:** every row whose `fetched_at` is more than 30 days old is deleted, whatever its `extraction_status` (`done`, `failed` or `pending`). A failed posting is therefore retried for at most 30 days after it was last fetched. The cleanup is a routine that runs by itself in the worker loop; how often is still open. What the pipeline remembers for good lives elsewhere: the job and `job_listings` (a posting whose fetch row was cleaned is still recognised by its listing).
 - Index on `(fetched_at)` where `extraction_status <> done` is the retry queue.
-- **Not used by the code yet.** The pipeline still saves into `jobs` (raw, extraction status and attempts). Moving that here is a later step, after which those columns leave `jobs`.
+- **Written by `save_posting` and `save_failure`** next to the job, in the same savepoint. A readable posting is `done` and linked to its job (`extraction_attempts` keeps the failed tries before it). An unreadable one is `failed`, linked to no job, and every failed read of the same `url` adds 1 to `extraction_attempts`; a failure never downgrades a row that is `done`. Seeing the same `url` again updates the row: the run, the raw payload and `fetched_at`. Postings and failures without a link have no `url` to match, so each one adds a row until the cleanup.
+- The old `jobs` columns (`raw`, `extraction_attempts`, `last_error`, `source_urls`) are still written too. They leave `jobs` in a later step.
 
 **Relationships:** belongs to zero or one `source_runs` row and zero or one `jobs` row. A job has zero or many fetches.
 
@@ -562,7 +563,7 @@ Where each source showed a job and when we saw it. Replaces `jobs.source_urls`.
 
 - **Unique** `(source_id, listing_url)`: one link is stored once per source.
 - One job can be listed on many sources. Feeds "also on".
-- **Not used by the code yet,** like `job_fetches`: the pipeline still writes `jobs.source_urls`.
+- **Written by `save_posting`** when a posting has a link (the old `jobs.source_urls` is still written too). Seeing the link again sets `last_seen` to the later of its old value and now, so it never falls before `first_seen` even when a slow worker's transaction started before the listing was created.
 
 **Relationships:** belongs to one source and one job.
 

@@ -95,6 +95,11 @@ def source_id(test_db_url: str, schema_loaded: None) -> Iterator[int]:
                     (created,),
                 )
             ]
+            conn.execute(
+                "DELETE FROM job_fetches WHERE source_run_id IN "
+                "(SELECT id FROM source_runs WHERE source_id = %s)",
+                (created,),
+            )
             conn.execute("DELETE FROM jobs WHERE source_id = %s", (created,))
             conn.execute("DELETE FROM source_runs WHERE source_id = %s", (created,))
             conn.execute("DELETE FROM sources WHERE id = %s", (created,))
@@ -434,3 +439,50 @@ def test_a_second_worker_skips_a_source_while_the_first_is_still_fetching(
     assert first_outcome is not None
     assert first_outcome.new == 1
     assert job_count(test_db_url, source_id) == 1
+
+
+# ---- staging -------------------------------------------------------------------------------
+
+
+def test_a_fetch_stages_every_posting_and_fetching_the_page_again_adds_no_rows(
+    test_db_url: str, source_id: int
+) -> None:
+    unreadable = item("bad")
+    del unreadable["description"]
+    client, _ = client_returning([item("a"), item("b"), unreadable])
+    staged_sql = (
+        "SELECT f.extraction_status, f.job_id IS NOT NULL FROM job_fetches f "
+        "JOIN source_runs r ON r.id = f.source_run_id WHERE r.source_id = %s "
+        "ORDER BY f.extraction_status"
+    )
+
+    first = run_fetch(test_db_url, source_id, client)
+
+    assert first is not None
+    assert rows(test_db_url, staged_sql, (source_id,)) == [
+        ("done", True),
+        ("done", True),
+        ("failed", False),  # an unreadable posting is staged, linked to no job
+    ]
+    listings_sql = "SELECT count(*) FROM job_listings WHERE source_id = %s"
+    assert rows(test_db_url, listings_sql, (source_id,)) == [(2,)]  # only jobs are listed
+
+    second = run_fetch(test_db_url, source_id, client)
+
+    assert second is not None
+    assert len(rows(test_db_url, staged_sql, (source_id,))) == 3  # updated, not added
+    assert rows(test_db_url, listings_sql, (source_id,)) == [(2,)]
+    runs = rows(
+        test_db_url,
+        "SELECT DISTINCT source_run_id FROM job_fetches WHERE source_run_id IN "
+        "(SELECT id FROM source_runs WHERE source_id = %s)",
+        (source_id,),
+    )
+    assert runs == [(second.run_id,)]  # every row now belongs to the latest run
+    attempts = rows(
+        test_db_url,
+        "SELECT extraction_attempts FROM job_fetches WHERE extraction_status = 'failed' "
+        "AND source_run_id = %s",
+        (second.run_id,),
+    )
+    assert attempts == [(2,)]  # failed twice
