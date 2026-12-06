@@ -34,5 +34,32 @@ services:
     # A cycle that is running is allowed to finish after `docker stop` (SIGTERM).
     stop_grace_period: 60s
 
+  # The tests, run inside Docker: `docker compose run --rm test` (extra arguments go to pytest,
+  # for example `docker compose run --rm test -q tests/db`). Not started by `docker compose up`.
+  test:
+    profiles: ["test"]
+    build:
+      context: .
+      target: test
+    # No env_file: the tests need no secrets, only the database login, which compose fills in
+    # from .env below. Always the `_test` database, never the real one.
+    environment:
+      TEST_DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/job_scout_test
+    depends_on:
+      db:
+        condition: service_healthy
+    # The files the tests read, read-only. Mounted one by one: mounting the whole project
+    # would hide the image's own .venv behind the one on your machine.
+    volumes:
+      - ./tests:/app/tests:ro
+      - ./db:/app/db:ro
+      - ./scripts:/app/scripts:ro
+      - ./sources.yaml:/app/sources.yaml:ro
+      - ./docker-compose.yml:/app/docker-compose.yml:ro
+      - ./Dockerfile:/app/Dockerfile:ro
+      - ./.dockerignore:/app/.dockerignore:ro
+    # No cache folder: the mounts are read-only, and a cache has no use in a throwaway container.
+    entrypoint: ["/app/.venv/bin/python", "-m", "pytest", "-p", "no:cacheprovider"]
+
 volumes:
   pgdata:
