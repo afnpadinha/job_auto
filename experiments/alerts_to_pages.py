@@ -25,13 +25,10 @@ from itertools import chain, zip_longest
 from pathlib import Path
 
 import httpx
-from careers_url import careers_url_from
 from check_mailbox import EMAIL_VARIABLE, PASSWORD_VARIABLE, MailboxError, settings_from_environment
 from read_alerts import DEFAULT_LIMIT, collect, read_messages, write_rows
 from search_alerts import (
-    KEY_VARIABLE,
     AlertRow,
-    Outcome,
     payload_a,
     read_rows,
     result_records,
@@ -39,6 +36,8 @@ from search_alerts import (
     write_results,
 )
 
+from job_scout.apply_link.links import careers_url_from
+from job_scout.apply_link.search import KEY_VARIABLE, Outcome
 from job_scout.http import HttpError
 from job_scout.sources.linkedin import AlertJob
 

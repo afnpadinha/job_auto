@@ -25,8 +25,9 @@ from typing import Any
 
 import httpx
 from english_gate import is_english_posting
-from verify_pages import HERE, USER_AGENT, norm
+from verify_pages import HERE, USER_AGENT
 
+from job_scout.apply_link.judge import norm
 from job_scout.sources.arbeitnow import fetch_page
 from job_scout.sources.errors import FetchError
 

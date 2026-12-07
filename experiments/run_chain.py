@@ -3,7 +3,7 @@ r"""Experiment: the whole search chain on one set of jobs, and several runs side
 The chain, in order, each step seeing only the jobs the earlier ones left unsolved:
   0. board hop       for jobs whose rows keep the address of their posting on the board
                      (`board_url`, Arbeitnow): ask the board where its Apply button leads, then
-                     open that company link and judge it (`board_hop.py`, `verify_pages.py`);
+                     open that company link and judge it (`apply_link/hop.py`, `verify_pages.py`);
   0b. name guess     for the companies still open, make board names from the company's name and
                      try them on Greenhouse, Ashby, Lever, Workable, Recruitee and Personio; on
                      a board that lists jobs, find the job and judge its page (`guess_board.py`);
@@ -50,64 +50,56 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from board_hop import FOUND as HOP_FOUND
-from board_hop import RATE_LIMITED as HOP_RATE_LIMITED
-from board_hop import apply_address, hop
 from check_mailbox import EMAIL_VARIABLE, PASSWORD_VARIABLE, MailboxError, settings_from_environment
-from find_on_careers import (
+from find_on_careers import pick_start, read_search_results, unsolved_jobs
+from fresh_arbeitnow_rows import DEFAULT_LIMIT as NEW_ROWS
+from fresh_arbeitnow_rows import run as fetch_new_arbeitnow
+from himalayas_rows import run as fetch_new_himalayas
+from read_alerts import DEFAULT_LIMIT as ALERT_EMAILS
+from read_alerts import collect, read_messages
+from read_alerts import write_rows as write_alert_rows
+from search_alerts import AlertRow, judge_result, payload_a, write_results
+from search_alerts import result_records as job_result_records
+from search_careers import company_key, read_companies, read_verified
+from search_careers import result_records as careers_records
+from search_careers import write_results as write_careers_results
+from verify_pages import HERE, USER_AGENT, candidates, check
+
+from job_scout.apply_link.careers import (
     FIELDS as FOUND_FIELDS,
 )
-from find_on_careers import (
+from job_scout.apply_link.careers import (
     FOUND,
     NO_START,
     NOT_LISTED,
     NOT_VERIFIED,
     UNREADABLE,
-    Fetcher,
     Job,
-    pick_start,
-    read_search_results,
     search_company,
-    unsolved_jobs,
 )
-from fresh_arbeitnow_rows import DEFAULT_LIMIT as NEW_ROWS
-from fresh_arbeitnow_rows import run as fetch_new_arbeitnow
-from guess_board import GUESS_FIELDS, guess_company
-from himalayas_rows import run as fetch_new_himalayas
-from read_alerts import DEFAULT_LIMIT as ALERT_EMAILS
-from read_alerts import collect, read_messages
-from read_alerts import write_rows as write_alert_rows
-from search_alerts import (
-    BOARD_DOMAINS,
+from job_scout.apply_link.guess import GUESS_FIELDS, guess_company
+from job_scout.apply_link.hop import FOUND as HOP_FOUND
+from job_scout.apply_link.hop import hop
+from job_scout.apply_link.judge import RECORD_NOTE
+from job_scout.apply_link.links import BOARD_DOMAINS, domain_of, on_domain
+from job_scout.apply_link.search import (
     KEY_VARIABLE,
-    AlertRow,
     Hit,
     SearchResult,
     build_payload,
-    domain_of,
-    judge_result,
-    on_domain,
-    payload_a,
+    kind_of,
     search,
     tag_hit,
-    write_results,
 )
-from search_alerts import result_records as job_result_records
-from search_careers import company_key, kind_of, read_companies, read_verified
-from search_careers import result_records as careers_records
-from search_careers import write_results as write_careers_results
-from verify_pages import (
-    HERE,
+from job_scout.apply_link.web import (
     PAUSE_SECONDS,
-    USER_AGENT,
+    RATE_LIMITED,
+    Fetcher,
+    HostPacer,
     Robots,
     SiteLimits,
-    candidates,
-    check,
     host_of,
 )
-from verify_record import RECORD_NOTE
-
 from job_scout.http import HttpError
 from job_scout.sources.linkedin import AlertJob
 
@@ -277,6 +269,7 @@ def board_hop(
     folder: Path,
     jobs: list[Job],
     client: httpx.Client,
+    fetcher: Fetcher,
     pause: float = PAUSE_SECONDS,
     limits: SiteLimits | None = None,
 ) -> bool:
@@ -291,7 +284,7 @@ def board_hop(
     todo = [job for job in jobs if job.board_url]
     progress = Progress(folder / "board_hop.partial.jsonl")
     done = progress.load()
-    robots = Robots(client, pause=pause)
+    robots = Robots(client, HostPacer(pause))
     for number, job in enumerate(todo, 1):
         key = f"{job.origin}:{job.id}"
         if key in done:
@@ -300,22 +293,8 @@ def board_hop(
             "origin": job.origin, "id": job.id, "company": job.company, "title": job.title,
             "board_url": job.board_url, "hop_reason": "", "url": "",
         }  # fmt: skip
-        board = host_of(job.board_url)
-        if limits.blocked(board):
-            done[key] = row | {"hop_reason": "rate limited (not asked)", "verdict": "no link"}
-            print(f"[0: {number}/{len(todo)}] rate limited (not asked)", flush=True)
-            continue
-        allowed = robots.allows(apply_address(job.board_url) or job.board_url)
-        if allowed is not True:  # disallowed, or robots.txt could not be read: not asked
-            reason = "robots.txt disallows" if allowed is False else "robots.txt unreadable"
-            done[key] = row | {"hop_reason": reason, "verdict": f"no link: {reason}"}
-            progress.add(key, done[key])
-            print(f"[0: {number}/{len(todo)}] {reason}", flush=True)
-            continue
-        result = hop(client, job.board_url)
+        result = hop(fetcher, f"hop:{key}", job.board_url)
         row |= {"hop_reason": result.reason, "url": result.link or ""}
-        if result.reason == HOP_RATE_LIMITED:
-            limits.record(board)
         if result.link:
             page_job = {
                 "id": job.id, "origin": job.origin, "title": job.title, "company": job.company,
@@ -325,7 +304,7 @@ def board_hop(
         else:
             row["verdict"] = f"no link: {result.reason}"
         done[key] = row
-        if result.reason != HOP_RATE_LIMITED and row["verdict"] != RATE_LIMITED_PAGE:
+        if result.reason != RATE_LIMITED and row["verdict"] != RATE_LIMITED_PAGE:
             progress.add(key, row)
         print(f"[0: {number}/{len(todo)}] {row['hop_reason']:24} {row['verdict'][:30]}", flush=True)
         time.sleep(pause)
@@ -412,7 +391,7 @@ def page_check(
     progress = Progress(folder / "page_check.partial.jsonl")
     done = progress.load()
     todo = candidates(out_dir=folder, rows_dir=folder, origins=origins(folder))
-    robots = Robots(client, pause=pause)
+    robots = Robots(client, HostPacer(pause))
     for number, job in enumerate(todo, 1):
         key = f"{job['origin']}:{job['id']}"
         if key in done:
@@ -738,10 +717,11 @@ def run(
     print(f"{len(jobs)} jobs in {folder.name}", flush=True)
 
     limits = SiteLimits()  # one count of 429s for every step, so a site that refused is left alone
-    fetcher = Fetcher(fetch_client, Robots(fetch_client, pause=pause), pause=pause, limits=limits)
+    pacer = HostPacer(pause)
+    fetcher = Fetcher(fetch_client, Robots(fetch_client, pacer), pacer, limits=limits)
     steps: list[tuple[Path, Callable[[], bool]]] = []
     if any(job.board_url for job in jobs):  # only a source whose rows keep the board's address
-        hop = lambda: board_hop(folder, jobs, page_client, pause, limits)  # noqa: E731
+        hop = lambda: board_hop(folder, jobs, page_client, fetcher, pause, limits)  # noqa: E731
         steps.append((folder / "hop_results.csv", hop))
     if guess:  # `--no-guess` leaves it out, to see what the later steps do alone
         steps.append((folder / "guess_results.csv", lambda: name_guess(folder, jobs, fetcher)))

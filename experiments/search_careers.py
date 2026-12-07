@@ -18,38 +18,24 @@ import argparse
 import csv
 import logging
 import os
-import re
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
 
 import httpx
-from careers_url import careers_url_from
-from search_alerts import (
-    ATS_DOMAINS,
-    BOARD_DOMAINS,
-    KEY_VARIABLE,
-    Hit,
-    build_payload,
-    domain_of,
-    on_domain,
-    search,
-    tag_hit,
-)
-from verify_pages import candidates, norm
+from verify_pages import candidates
 
+from job_scout.apply_link.judge import norm
+from job_scout.apply_link.links import (
+    BOARD_DOMAINS,
+    site_key,
+)
+from job_scout.apply_link.search import KEY_VARIABLE, Hit, build_payload, kind_of, search
 from job_scout.http import HttpError
 
 logger = logging.getLogger("search_careers")
 
 HERE = Path(__file__).parent
-# Words in a link or title that say "this is where the company lists its jobs".
-CAREER_WORDS = re.compile(
-    r"(?i)career|karriere|\bjobs?\b|stellen|join-us|work-with-us|vacanc|open-positions"
-)
-# Second-level labels that belong to the country, so the company's name is one label further left.
-_COUNTRY_SECOND_LEVELS = {"co", "com", "org", "ac", "gov"}
 # How far down the results a correct answer still counts as "near the top".
 NEAR_THE_TOP = 3
 
@@ -65,38 +51,6 @@ class Company:
 def company_key(name: str) -> str:
     """The company's name as one comparable word list (case, accents and legal form ignored)."""
     return norm(name)
-
-
-def kind_of(hit: Hit, company: str) -> str:
-    """Label a result by where it is and what it looks like.
-
-    Returns:
-        'board' (a company's list on a hiring system), 'ats other' (a hiring system page with no
-        company board in it), 'own careers page', 'own site' or 'other'.
-    """
-    tag = tag_hit(hit, company)
-    if tag == "ATS":
-        return "board" if careers_url_from(hit.url) else "ats other"
-    if tag == "NAME":
-        path = urlparse(hit.url).path
-        return "own careers page" if CAREER_WORDS.search(path + " " + hit.title) else "own site"
-    return "other"
-
-
-def site_key(url: str) -> str | None:
-    """What identifies the company's place on the web: its board on a hiring system, else its site.
-
-    Two links with the same key are the same company's board or the same company's site.
-    """
-    host = domain_of(url)
-    if not host:
-        return None
-    if on_domain(host, ATS_DOMAINS):
-        board = careers_url_from(url)
-        return board.lower() if board else None
-    labels = host.split(".")
-    keep = 3 if len(labels) >= 3 and labels[-2] in _COUNTRY_SECOND_LEVELS else 2
-    return ".".join(labels[-keep:])
 
 
 def read_companies(paths: list[Path]) -> list[Company]:

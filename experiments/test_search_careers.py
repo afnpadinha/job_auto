@@ -9,66 +9,15 @@ from typing import Any
 
 import pytest
 import search_careers as sc
-from search_alerts import KEY_VARIABLE, Hit, SearchResult
 
+from job_scout.apply_link.links import domain_of
+from job_scout.apply_link.search import KEY_VARIABLE, Hit, SearchResult
 from job_scout.http import HttpError
 
 
 def hit(url: str, title: str = "Careers") -> Hit:
     """A search result for a link."""
-    return Hit(title=title, url=url, domain=sc.domain_of(url))
-
-
-# ---- labelling a result ----------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("url", "title", "expected"),
-    [
-        ("https://jobs.ashbyhq.com/acme/123-dev", "Dev", "board"),
-        ("https://acme.recruitee.com/o/dev", "Dev", "board"),
-        ("https://jobs.workable.com/view/abc", "Dev", "ats other"),
-        ("https://www.acme.example/careers", "Careers at Acme", "own careers page"),
-        ("https://www.acme.example/about", "Karriere bei Acme", "own careers page"),
-        ("https://www.acme.example/about", "About Acme", "own site"),
-        ("https://www.unrelated.example/acme-jobs", "Acme jobs", "other"),
-    ],
-)
-def test_a_result_is_labelled_by_where_it_is_and_what_it_looks_like(
-    url: str, title: str, expected: str
-) -> None:
-    """Hiring-system boards, the company's careers page, its site, or something else."""
-    assert sc.kind_of(hit(url, title), "Acme GmbH") == expected
-
-
-# ---- what identifies a place on the web ------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("url", "expected"),
-    [
-        ("https://jobs.ashbyhq.com/acme/123-dev", "https://jobs.ashbyhq.com/acme"),
-        ("https://jobs.ashbyhq.com/acme", "https://jobs.ashbyhq.com/acme"),
-        ("https://jobs.lever.co/acme/abc-1", "https://jobs.lever.co/acme"),
-        ("https://acme.recruitee.com/o/dev", "https://acme.recruitee.com"),
-        ("https://www.acme.com/careers/dev", "acme.com"),
-        ("https://careers.acme.com", "acme.com"),
-        ("https://jobs.acme.co.uk/x", "acme.co.uk"),
-    ],
-)
-def test_two_links_of_one_board_or_one_site_have_the_same_key(url: str, expected: str) -> None:
-    """A board is told by its list page, a company's own site by its registered domain."""
-    assert sc.site_key(url) == expected
-
-
-def test_a_hiring_system_page_with_no_company_in_it_has_no_key() -> None:
-    """The cross-company site of Workable is not a company's board."""
-    assert sc.site_key("https://jobs.workable.com/view/abc") is None
-
-
-def test_a_link_without_a_host_has_no_key() -> None:
-    """Nothing to compare."""
-    assert sc.site_key("not a link") is None
+    return Hit(title=title, url=url, domain=domain_of(url))
 
 
 # ---- comparing with what we know -------------------------------------------------------------

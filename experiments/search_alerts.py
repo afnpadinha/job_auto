@@ -18,61 +18,25 @@ import argparse
 import csv
 import logging
 import os
-import re
 from collections import Counter
 from dataclasses import dataclass
-from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 import httpx
-from pydantic import BaseModel, ValidationError
 
-from job_scout.http import HttpError, request_json
+from job_scout.apply_link.links import ATS_DOMAINS, BOARD_DOMAINS
+from job_scout.apply_link.search import (
+    KEY_VARIABLE,
+    Outcome,
+    SearchResult,
+    build_payload,
+    search,
+)
+from job_scout.apply_link.search import judge_result as judge
+from job_scout.http import HttpError
 
 logger = logging.getLogger("search_alerts")
-
-SEARCH_URL = "https://api.langsearch.com/v1/web-search"
-KEY_VARIABLE = "LANGSEARCH_API_KEY"
-TITLE_SIMILARITY = 0.85  # how alike two titles must be to count as the same job
-RESULTS_PER_SEARCH = 5  # each result carries a long text, and the text is what uses the allowance
-
-# Job boards and aggregators: copies of a posting, not the employer's page. Left out of search A.
-BOARD_DOMAINS = [
-    "linkedin.com", "indeed.com", "glassdoor.com", "stepstone.at", "stepstone.de", "xing.com",
-    "karriere.at", "kununu.com", "jooble.org", "adzuna.at", "builtin.com", "studysmarter.de",
-    "hvcapital.com", "bankersbrain.ai",
-]  # fmt: skip
-# Recruiting platforms that host a company's own postings: the only places search B looks.
-ATS_DOMAINS = [
-    "smartrecruiters.com", "greenhouse.io", "lever.co", "ashbyhq.com", "personio.de",
-    "personio.com", "workable.com", "recruitee.com", "join.com", "teamtailor.com",
-    "myworkdayjobs.com", "successfactors.com", "successfactors.eu",
-]  # fmt: skip
-
-
-class _Page(BaseModel):
-    name: str
-    url: str
-
-
-class _WebPages(BaseModel):
-    value: list[_Page] = []
-
-
-class _Data(BaseModel):
-    webPages: _WebPages = _WebPages()  # noqa: N815 - the service's own field name
-
-
-class _Usage(BaseModel):
-    input_tokens: int = 0
-    output_tokens: int = 0
-
-
-class _SearchResponse(BaseModel):
-    data: _Data
-    usage: _Usage = _Usage()
 
 
 @dataclass(frozen=True)
@@ -85,23 +49,6 @@ class AlertRow:
     city: str
 
 
-@dataclass(frozen=True)
-class Hit:
-    """One search result."""
-
-    title: str
-    url: str
-    domain: str
-
-
-@dataclass(frozen=True)
-class SearchResult:
-    """What one search returned and what it cost in tokens."""
-
-    hits: list[Hit]
-    tokens: int
-
-
 def read_rows(path: Path) -> list[AlertRow]:
     """Read the alert rows from a CSV with the columns of `AlertRow`."""
     with path.open(newline="", encoding="utf-8") as handle:
@@ -111,104 +58,6 @@ def read_rows(path: Path) -> list[AlertRow]:
 def build_query(row: AlertRow) -> str:
     """The words to search for: the alert's own title, company and city."""
     return f"{row.title} {row.company} {row.city}"
-
-
-def build_payload(
-    query: str, *, include: list[str] | None = None, exclude: list[str] | None = None
-) -> dict[str, Any]:
-    """Build the request body. Domain filters are sent only when given."""
-    payload: dict[str, Any] = {"query": query, "count": RESULTS_PER_SEARCH}
-    if include:
-        payload["includeDomains"] = include
-    if exclude:
-        payload["excludeDomains"] = exclude
-    return payload
-
-
-def domain_of(url: str) -> str:
-    """The host of a link without a leading `www.`."""
-    return (urlparse(url).hostname or "").removeprefix("www.")
-
-
-def on_domain(domain: str, domains: list[str]) -> bool:
-    """True if `domain` is one of `domains` or a subdomain of one of them."""
-    # The dot matters: "notlever.co" must not count as "lever.co".
-    return any(domain == d or domain.endswith("." + d) for d in domains)
-
-
-def _letters(text: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", text.lower())
-
-
-def tag_hit(hit: Hit, company: str) -> str:
-    """Label a result: ATS (a recruiting platform), NAME (the company's name is in the domain)."""
-    if on_domain(hit.domain, ATS_DOMAINS):
-        return "ATS"
-    first_word = _letters(company.split()[0]) if company.split() else ""
-    return "NAME" if first_word and first_word in _letters(hit.domain) else "other"
-
-
-def search(client: httpx.Client, api_key: str, payload: dict[str, Any]) -> SearchResult:
-    """Run one search.
-
-    Raises:
-        HttpError: If the call fails, the status is an error (429 means a limit was reached),
-            or the answer does not have the expected shape.
-    """
-    answer = request_json(
-        client, "POST", SEARCH_URL, json=payload, headers={"Authorization": f"Bearer {api_key}"}
-    )
-    try:
-        parsed = _SearchResponse.model_validate(answer)
-    except ValidationError as error:
-        raise HttpError(
-            "bad_response", f"unexpected answer from the search service ({error.error_count()})"
-        ) from error
-    hits = [Hit(p.name, p.url, domain_of(p.url)) for p in parsed.data.webPages.value]
-    return SearchResult(hits, parsed.usage.input_tokens + parsed.usage.output_tokens)
-
-
-def title_matches(wanted: str, found: str) -> bool:
-    """True if a result's title is the alert's title, ignoring case, spacing and a site suffix."""
-    wanted_letters, found_letters = _letters(wanted), _letters(found)
-    if not wanted_letters or not found_letters:
-        return False
-    # Result titles add the company or site ("... | SmartRecruiters"), so containment counts.
-    if wanted_letters in found_letters:
-        return True
-    return SequenceMatcher(None, wanted_letters, found_letters).ratio() >= TITLE_SIMILARITY
-
-
-def judge(marked: list[tuple[Hit, str, bool]]) -> tuple[str, str]:
-    """Sum up one search: how good is the best result, and which link is it.
-
-    Args:
-        marked: Each result with its tag (see `tag_hit`) and whether its title matched.
-
-    Returns:
-        (verdict, url). The verdict is "found" (employer's page, same title), "company only"
-        (employer's page, other title), "board only" (same title, but on some other site) or
-        "none". The url is empty for "none".
-    """
-    for verdict, wanted_employer, wanted_match in [
-        ("found", True, True),
-        ("company only", True, False),
-        ("board only", False, True),
-    ]:
-        for hit, tag, matched in marked:
-            if (tag != "other") == wanted_employer and matched == wanted_match:
-                return verdict, hit.url
-    return "none", ""
-
-
-@dataclass(frozen=True)
-class Outcome:
-    """One search for one row: every result marked, the verdict on the best one, the cost."""
-
-    marked: list[tuple[Hit, str, bool]]  # each hit with its tag and whether its title matched
-    verdict: str
-    url: str
-    tokens: int
 
 
 def payload_a(row: AlertRow) -> dict[str, Any]:
@@ -227,11 +76,7 @@ def _searches(row: AlertRow, *, with_b: bool) -> dict[str, dict[str, Any]]:
 
 def judge_result(row: AlertRow, result: SearchResult) -> Outcome:
     """Mark every result of a search for one row and judge the best. Pure: no network."""
-    marked = [
-        (hit, tag_hit(hit, row.company), title_matches(row.title, hit.title)) for hit in result.hits
-    ]
-    verdict, url = judge(marked)
-    return Outcome(marked, verdict, url, result.tokens)
+    return judge(row.title, row.company, result)
 
 
 def run_search(

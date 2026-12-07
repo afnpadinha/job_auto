@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 import pytest
 from check_mailbox import MailboxError
-from find_on_careers import FOUND, NO_START, NOT_LISTED, Job
+from fakes import Server, job_page, lever_list
 from fresh_arbeitnow_rows import API_URL
 from himalayas_rows import HIMALAYAS_URL
 from run_chain import (
@@ -40,11 +40,11 @@ from run_chain import (
     saved_rows,
     write_table,
 )
-from search_alerts import Hit, SearchResult
-from test_find_on_careers import Server, job_page, lever_list
-from verify_pages import Robots, SiteLimits
-from verify_record import RECORD_NOTE
 
+from job_scout.apply_link.careers import FOUND, NO_START, NOT_LISTED, Job
+from job_scout.apply_link.judge import RECORD_NOTE
+from job_scout.apply_link.search import Hit, SearchResult
+from job_scout.apply_link.web import HostPacer, Robots, SiteLimits
 from job_scout.http import HttpError
 from job_scout.sources.linkedin import AlertJob
 
@@ -1332,9 +1332,7 @@ def test_after_two_429s_the_board_is_not_asked_again_and_the_jobs_go_to_the_sear
 
     assert len([u for u in server.asked if u.endswith("/apply")]) == 2
     lines = read_table(folder / "chain_results.csv")
-    assert [row["hop"] for row in lines] == ["rate limited (429)"] * 2 + [
-        "rate limited (not asked)"
-    ] * 2
+    assert [row["hop"] for row in lines] == ["rate limited (429)"] * 4  # the last two not asked
 
 
 def test_a_board_whose_robots_txt_disallows_the_apply_address_is_never_asked(
@@ -1563,7 +1561,7 @@ def test_chain_rows_looks_at_the_steps_in_the_order_they_run() -> None:
 def test_check_page_does_not_ask_a_site_that_refused_twice_and_says_so() -> None:
     """Check page does not ask a site that refused twice and says so."""
     page_client, _, server = clients({"https://x.test/job": (429, "slow")})
-    robots = Robots(page_client, pause=0)
+    robots = Robots(page_client, HostPacer(0))
     limits = SiteLimits()
     job = {
         "id": "1",

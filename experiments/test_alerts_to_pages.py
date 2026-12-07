@@ -9,9 +9,9 @@ import json
 import alerts_to_pages as atp
 import httpx
 import read_alerts
-from search_alerts import Hit, Outcome
 from test_read_alerts import JOB_1, JOB_2, FakeMailbox, _alert
 
+from job_scout.apply_link.search import Hit, Outcome
 from job_scout.sources.linkedin import AlertJob
 
 KEY = "test-key-123"
